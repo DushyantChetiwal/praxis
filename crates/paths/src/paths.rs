@@ -152,14 +152,17 @@ impl ProfilesRegistry {
     }
 
     pub fn ensure_profile(&mut self, name: &str) {
-        if name != DEFAULT_PROFILE && is_valid_profile_name(name) && !self.profiles.iter().any(|p| p == name) {
+        if name != DEFAULT_PROFILE
+            && is_valid_profile_name(name)
+            && !self.profiles.iter().any(|p| p.as_str() == name)
+        {
             self.profiles.push(name.to_owned());
         }
     }
 
     pub fn remove_profile(&mut self, name: &str) {
-        self.profiles.retain(|profile| profile != name);
-        self.folders.retain(|_, profile| profile != name);
+        self.profiles.retain(|profile| profile.as_str() != name);
+        self.folders.retain(|_, profile| profile.as_str() != name);
     }
 
     /// The profile assigned to `folder` or one of its ancestors, if any.
