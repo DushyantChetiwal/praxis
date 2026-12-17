@@ -69,7 +69,9 @@ mod windows_impl {
 
         // Never move the live installation unless Setup has staged its replacement.
         ensure!(
-            app_dir.join("install/Zed.exe").is_file(),
+            app_dir
+                .join(crate::updater::update_paths().staged_application_executable)
+                .is_file(),
             "No staged Zed update"
         );
         log::info!("======= Starting Zed update =======");

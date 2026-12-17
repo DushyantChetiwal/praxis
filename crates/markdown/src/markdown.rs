@@ -1309,7 +1309,7 @@ impl Markdown {
             {
                 // Laid out this frame, so nothing else needs telling.
                 self.should_reparse = false;
-                self.parsed_markdown = parsed;
+                self.parsed_markdown = Arc::new(parsed);
                 self.images_by_source_offset.clear();
                 return;
             }
@@ -1367,7 +1367,7 @@ impl Markdown {
         self.pending_parse = None;
         self.options.defer_parsing = true;
         self.should_reparse = false;
-        self.parsed_markdown = ParsedMarkdown::default();
+        self.parsed_markdown = Arc::default();
         self.images_by_source_offset.clear();
         self.mermaid_state.clear(cx);
         self.mermaid_views.clear();

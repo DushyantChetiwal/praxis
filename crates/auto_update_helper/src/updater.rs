@@ -20,8 +20,6 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 
-use crate::windows_impl::WM_JOB_UPDATED;
-
 const LINUX_REMOTE_SERVER: &str = "zed-remote-server-linux-x86_64.gz";
 const OLD_LINUX_REMOTE_SERVER: &str = "old\\zed-remote-server-linux-x86_64.gz";
 const STAGED_LINUX_REMOTE_SERVER: &str = "install\\zed-remote-server-linux-x86_64.gz";
@@ -38,7 +36,7 @@ struct UpdatePaths {
     staged_cli_script: &'static str,
 }
 
-fn update_paths() -> &'static UpdatePaths {
+pub(crate) fn update_paths() -> &'static UpdatePaths {
     static ZED_PATHS: UpdatePaths = UpdatePaths {
         application_executable: "Zed.exe",
         old_application_executable: "old\\Zed.exe",
@@ -338,11 +336,11 @@ mod test {
     use std::{ffi::OsString, fs, path::Path};
 
     use super::{
-        LINUX_REMOTE_SERVER, STAGED_LINUX_REMOTE_SERVER, installation_jobs, jobs, perform_update,
-        replace_files, update_paths, zed_launch_command,
+        LINUX_REMOTE_SERVER, STAGED_LINUX_REMOTE_SERVER, installation_jobs, jobs, replace_files,
+        update_paths, zed_launch_command,
     };
 
-    fn write_installation(app_dir: &Path, staged_remote_server: bool) {
+    fn write_update_installation(app_dir: &Path, staged_remote_server: bool) {
         let paths = update_paths();
         let mut files = vec![
             (paths.application_executable, "old"),
@@ -373,7 +371,7 @@ mod test {
     fn test_an_update_replaces_the_bundled_wsl_remote_server() {
         let app_dir = tempfile::tempdir().unwrap();
         let app_dir = app_dir.path();
-        write_installation(app_dir, true);
+        write_update_installation(app_dir, true);
 
         for job in installation_jobs().iter() {
             job.apply(app_dir).unwrap();
@@ -389,7 +387,7 @@ mod test {
     fn test_a_rolled_back_update_restores_the_bundled_wsl_remote_server() {
         let app_dir = tempfile::tempdir().unwrap();
         let app_dir = app_dir.path();
-        write_installation(app_dir, true);
+        write_update_installation(app_dir, true);
 
         let jobs = installation_jobs();
         for job in &jobs {
@@ -407,7 +405,7 @@ mod test {
     fn test_an_update_without_a_staged_wsl_remote_server_still_succeeds() {
         let app_dir = tempfile::tempdir().unwrap();
         let app_dir = app_dir.path();
-        write_installation(app_dir, false);
+        write_update_installation(app_dir, false);
 
         for job in installation_jobs().iter() {
             job.apply(app_dir).unwrap();

@@ -10,7 +10,7 @@ use windows::{
     core::{HSTRING, PCWSTR, w},
 };
 
-use crate::updater::{JOBS, perform_update};
+use crate::updater::{jobs, perform_update};
 
 const PROGRESS_BAR: i32 = 100;
 const WM_JOB_UPDATED: u32 = WM_APP + 1;
@@ -98,7 +98,7 @@ unsafe extern "system" fn dialog_proc<F: FnOnce(HWND)>(
                 PROGRESS_BAR,
                 PBM_SETRANGE32,
                 WPARAM(0),
-                LPARAM(JOBS.len() as _),
+                LPARAM(jobs().len() as _),
             );
             SendDlgItemMessageW(hwnd, PROGRESS_BAR, PBM_SETSTEP, WPARAM(1), LPARAM(0));
             let on_init = &mut *(lparam.0 as *mut Option<F>);
