@@ -2,9 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod reliability;
-mod watchdog;
 #[cfg(all(target_os = "macos", feature = "visual-tests"))]
 mod screenshot;
+mod watchdog;
 mod watcher_debug;
 mod zed;
 

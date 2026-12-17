@@ -5,7 +5,6 @@ mod agent_panel;
 mod agent_registry_ui;
 mod architect_ui;
 mod automation;
-mod buffer_codegen;
 mod completion_provider;
 mod config_options;
 mod context_server_configuration;
@@ -21,8 +20,6 @@ mod model_search;
 mod model_selector;
 mod model_selector_popover;
 pub mod remote;
-mod terminal_codegen;
-mod terminal_inline_assistant;
 mod system_notifications;
 pub mod terminal_thread_metadata_store;
 #[cfg(any(test, feature = "test-support"))]

@@ -1492,7 +1492,6 @@ impl Element for TerminalElement {
                     })
                 };
 
-
                 LayoutState {
                     hitbox,
                     batched_text_runs,
