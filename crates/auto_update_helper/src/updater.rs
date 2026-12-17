@@ -24,16 +24,16 @@ const LINUX_REMOTE_SERVER: &str = "zed-remote-server-linux-x86_64.gz";
 const OLD_LINUX_REMOTE_SERVER: &str = "old\\zed-remote-server-linux-x86_64.gz";
 const STAGED_LINUX_REMOTE_SERVER: &str = "install\\zed-remote-server-linux-x86_64.gz";
 
-struct UpdatePaths {
-    application_executable: &'static str,
-    old_application_executable: &'static str,
-    cli_executable: &'static str,
-    old_cli_executable: &'static str,
-    cli_script: &'static str,
-    old_cli_script: &'static str,
-    staged_application_executable: &'static str,
-    staged_cli_executable: &'static str,
-    staged_cli_script: &'static str,
+pub(crate) struct UpdatePaths {
+    pub(crate) application_executable: &'static str,
+    pub(crate) old_application_executable: &'static str,
+    pub(crate) cli_executable: &'static str,
+    pub(crate) old_cli_executable: &'static str,
+    pub(crate) cli_script: &'static str,
+    pub(crate) old_cli_script: &'static str,
+    pub(crate) staged_application_executable: &'static str,
+    pub(crate) staged_cli_executable: &'static str,
+    pub(crate) staged_cli_script: &'static str,
 }
 
 pub(crate) fn update_paths() -> &'static UpdatePaths {
@@ -128,7 +128,7 @@ impl Job {
     }
 }
 
-fn jobs() -> &'static [Job] {
+pub(crate) fn jobs() -> &'static [Job] {
     static JOBS: LazyLock<Vec<Job>> = LazyLock::new(installation_jobs);
     &JOBS
 }

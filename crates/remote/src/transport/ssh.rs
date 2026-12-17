@@ -1073,7 +1073,7 @@ impl SshRemoteConnection {
             paths::remote_server_dir_relative().join(RelPath::from_unix_str(&binary_name).unwrap());
 
         let expected_commit = cx.update(|cx| AppCommitSha::try_global(cx).map(|sha| sha.full()));
-        let binary_exists_on_server = self
+        let binary_exists_on_server = match self
             .socket
             .run_command(
                 self.ssh_shell_kind,
@@ -1082,13 +1082,17 @@ impl SshRemoteConnection {
                 true,
             )
             .await
-            .is_ok_and(|installed_version| {
-                super::installed_remote_server_is_current(
-                    release_channel,
-                    &installed_version,
-                    expected_commit.as_deref(),
-                )
-            });
+        {
+            Ok(installed_version) => {
+                server_binary_responded(Ok(installed_version.clone()))
+                    && super::installed_remote_server_is_current(
+                        release_channel,
+                        &installed_version,
+                        expected_commit.as_deref(),
+                    )
+            }
+            Err(_) => false,
+        };
 
         #[cfg(any(debug_assertions, feature = "build-remote-server-binary"))]
         if let Some(remote_server_path) = super::build_remote_server_from_source(

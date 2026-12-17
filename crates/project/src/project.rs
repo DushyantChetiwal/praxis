@@ -2228,7 +2228,7 @@ impl Project {
             Self::remote(
                 remote,
                 client,
-                NodeRuntime::unavailable(),
+                cx.new(|_| ManagedResourceStore::default()),
                 user_store,
                 Arc::new(LanguageRegistry::test(cx.background_executor().clone())),
                 client_fs,

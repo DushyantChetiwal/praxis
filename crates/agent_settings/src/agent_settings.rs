@@ -282,12 +282,6 @@ impl AgentSettings {
             .or(self.workhorse_model.as_ref())
     }
 
-    pub fn effective_inline_assistant_model(&self) -> Option<&LanguageModelSelection> {
-        self.inline_assistant_model
-            .as_ref()
-            .or(self.workhorse_model.as_ref())
-    }
-
     pub fn effective_commit_message_model(&self) -> Option<&LanguageModelSelection> {
         self.commit_message_model
             .as_ref()
@@ -1332,12 +1326,6 @@ mod tests {
         assert_eq!(
             settings
                 .effective_subagent_model()
-                .map(|selection| selection.model.as_str()),
-            Some("gemini-4-hydrogen")
-        );
-        assert_eq!(
-            settings
-                .effective_inline_assistant_model()
                 .map(|selection| selection.model.as_str()),
             Some("gemini-4-hydrogen")
         );

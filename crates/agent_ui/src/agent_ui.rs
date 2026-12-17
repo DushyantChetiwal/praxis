@@ -1069,9 +1069,6 @@ fn update_active_language_model_from_settings(cx: &mut App) {
         .is_none();
 
     let default = settings.default_model.as_ref().map(to_selected_model);
-    let inline_assistant = settings
-        .effective_inline_assistant_model()
-        .map(to_selected_model);
     let commit_message = settings
         .effective_commit_message_model()
         .map(to_selected_model);
@@ -1079,11 +1076,6 @@ fn update_active_language_model_from_settings(cx: &mut App) {
         .effective_thread_summary_model()
         .map(to_selected_model);
     let compaction = settings.effective_compaction_model().map(to_selected_model);
-    let inline_alternatives = settings
-        .inline_alternatives
-        .iter()
-        .map(to_selected_model)
-        .collect::<Vec<_>>();
 
     LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
         registry.select_default_model(default.as_ref(), cx);
@@ -1616,10 +1608,6 @@ mod tests {
 
             let registry = LanguageModelRegistry::read_global(cx);
             assert_eq!(registry.default_model().map(|m| m.id()), Some(carbon.id()));
-            assert_eq!(
-                registry.inline_assistant_model().map(|m| m.id()),
-                Some(hydrogen.id())
-            );
             assert_eq!(
                 registry.commit_message_model(cx).map(|m| m.id()),
                 Some(hydrogen.id())
