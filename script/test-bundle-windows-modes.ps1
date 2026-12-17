@@ -109,7 +109,7 @@ try {
             $debugArchive = 'selected-mode.dbg.zip'
             $expectedSymbols = @()
             if ($case.Desktop) {
-                $expectedSymbols += @('zed', 'cli', 'auto_update_helper', 'explorer_command_injector') |
+                $expectedSymbols += @('zed', 'cli', 'auto_update_helper') |
                     ForEach-Object { ".\$CargoOutDir\$_.pdb" }
             }
             if ($case.Remote) { $expectedSymbols += ".\$CargoOutDir\remote_server.pdb" }
@@ -168,8 +168,8 @@ try {
             }
             function Copy-Item($Path, $Destination, [switch]$Force) { $copies.Add($Path) }
             BuildZedAndItsFriends
-            AssertEqual $commands.Count 2 'Desktop and shell-extension builds are both checked'
-            AssertEqual $copies.Count 4 'Only the existing installer binaries are staged'
+            AssertEqual $commands.Count 1 'Desktop builds zed, cli, and auto_update_helper in one cargo invocation'
+            AssertEqual $copies.Count 3 'Only the existing installer binaries are staged'
         }
     }
 
