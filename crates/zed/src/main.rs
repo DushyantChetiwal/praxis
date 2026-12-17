@@ -273,12 +273,12 @@ fn main() {
             directory.as_os_str().to_owned(),
         ]
     } else if let Some(profile) = profile.as_deref() {
-        let app_name = if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable
-        {
-            release_channel::RELEASE_CHANNEL.display_name()
-        } else {
-            paths::APP_NAME
-        };
+        let app_name =
+            if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
+                release_channel::RELEASE_CHANNEL.display_name()
+            } else {
+                paths::APP_NAME
+            };
         let base = paths::platform_data_dir_for(app_name);
         let directory = paths::profile_data_dir(&base, profile);
         let directory = paths::set_custom_data_dir(directory.to_string_lossy().as_ref());

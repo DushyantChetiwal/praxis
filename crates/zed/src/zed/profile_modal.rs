@@ -52,9 +52,8 @@ impl ProfileModal {
         }
 
         if !paths::is_valid_profile_name(&profile) {
-            self.last_error = Some(
-                "Use letters, digits, '-', '_' or '.' for the profile name.".into(),
-            );
+            self.last_error =
+                Some("Use letters, digits, '-', '_' or '.' for the profile name.".into());
             cx.notify();
             return;
         }

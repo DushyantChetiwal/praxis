@@ -526,12 +526,12 @@ fn run() -> Result<()> {
     let user_data_dir = if let Some(dir) = args.user_data_dir.clone() {
         Some(dir)
     } else if let Some(profile) = profile.as_deref() {
-        let app_name = if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable
-        {
-            release_channel::RELEASE_CHANNEL.display_name()
-        } else {
-            paths::APP_NAME
-        };
+        let app_name =
+            if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
+                release_channel::RELEASE_CHANNEL.display_name()
+            } else {
+                paths::APP_NAME
+            };
         let base = paths::platform_data_dir_for(app_name);
         Some(
             paths::profile_data_dir(&base, profile)

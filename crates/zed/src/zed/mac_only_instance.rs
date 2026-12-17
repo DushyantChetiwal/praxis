@@ -41,12 +41,9 @@ fn address() -> SocketAddr {
     // run at the same time.
     let profile_offset = paths::profile()
         .map(|profile| {
-            profile
-                .bytes()
-                .fold(0u32, |hash, byte| {
-                    hash.wrapping_mul(31).wrapping_add(u32::from(byte))
-                })
-                % u32::from(USER_BLOCK)
+            profile.bytes().fold(0u32, |hash, byte| {
+                hash.wrapping_mul(31).wrapping_add(u32::from(byte))
+            }) % u32::from(USER_BLOCK)
         })
         .unwrap_or(0) as u16;
     let port = port + profile_offset;
