@@ -813,7 +813,9 @@ impl TitleBar {
     }
 
     fn render_profile_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let current_profile = paths::profile().unwrap_or(paths::DEFAULT_PROFILE).to_owned();
+        let current_profile = paths::profile()
+            .unwrap_or(paths::DEFAULT_PROFILE)
+            .to_owned();
         let registry = paths::ProfilesRegistry::load();
         let profiles = registry.all_profiles();
         let current_folder = self.effective_active_worktree(cx).and_then(|worktree| {
@@ -867,8 +869,7 @@ impl TitleBar {
                                         .child(Label::new(profile))
                                         .when(is_current, |this| {
                                             this.child(
-                                                Icon::new(IconName::Check)
-                                                    .color(Color::Accent),
+                                                Icon::new(IconName::Check).color(Color::Accent),
                                             )
                                         })
                                         .into_any_element()
@@ -903,8 +904,7 @@ impl TitleBar {
                                             .child(Label::new(profile))
                                             .when(is_assigned, |this| {
                                                 this.child(
-                                                    Icon::new(IconName::Check)
-                                                        .color(Color::Accent),
+                                                    Icon::new(IconName::Check).color(Color::Accent),
                                                 )
                                             })
                                             .into_any_element()
@@ -912,10 +912,8 @@ impl TitleBar {
                                 },
                                 move |_window, _cx| {
                                     let mut registry = paths::ProfilesRegistry::load();
-                                    registry.assign_folder(
-                                        &folder_for_click,
-                                        Some(&profile_for_click),
-                                    );
+                                    registry
+                                        .assign_folder(&folder_for_click, Some(&profile_for_click));
                                     registry.save().log_err();
                                 },
                             );

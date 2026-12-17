@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use editor::Editor;
 use gpui::{
-    AppContext as _, DismissEvent, Entity, EventEmitter, Focusable, ReadGlobal, Styled,
-    WeakEntity, px,
+    AppContext as _, DismissEvent, Entity, EventEmitter, Focusable, ReadGlobal, Styled, WeakEntity,
+    px,
 };
 use ui::{
     ActiveTheme, App, Button, ButtonStyle, Color, Context, FluentBuilder, InteractiveElement,
@@ -40,20 +40,18 @@ impl ProfileModal {
             editor.set_placeholder_text("work", window, cx);
             editor
         });
-        let current_folder = workspace
-            .upgrade()
-            .and_then(|workspace| {
-                workspace
-                    .read_with(cx, |workspace, cx| {
-                        workspace.visible_worktrees(cx).find_map(|worktree| {
-                            let worktree = worktree.read(cx);
-                            worktree
-                                .as_local()
-                                .map(|local| local.abs_path().to_path_buf())
-                        })
+        let current_folder = workspace.upgrade().and_then(|workspace| {
+            workspace
+                .read_with(cx, |workspace, cx| {
+                    workspace.visible_worktrees(cx).find_map(|worktree| {
+                        let worktree = worktree.read(cx);
+                        worktree
+                            .as_local()
+                            .map(|local| local.abs_path().to_path_buf())
                     })
-                    .ok()
-            });
+                })
+                .ok()
+        });
         Self {
             workspace,
             editor,
@@ -86,9 +84,8 @@ impl ProfileModal {
             return;
         }
         if !paths::is_valid_profile_name(&name) {
-            self.last_error = Some(
-                "Use letters, digits, '-', '_' or '.' for the profile name.".into(),
-            );
+            self.last_error =
+                Some("Use letters, digits, '-', '_' or '.' for the profile name.".into());
             cx.notify();
             return;
         }
@@ -131,7 +128,9 @@ impl ProfileModal {
 impl Render for ProfileModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let current_profile = paths::profile().unwrap_or(paths::DEFAULT_PROFILE).to_owned();
+        let current_profile = paths::profile()
+            .unwrap_or(paths::DEFAULT_PROFILE)
+            .to_owned();
         let profiles = self.registry.all_profiles();
         let current_folder = self.current_folder.clone();
         let assigned_profile = current_folder
@@ -179,33 +178,27 @@ impl Render for ProfileModal {
                                 .size(LabelSize::Small),
                             )
                             .when(current_folder.is_some(), |this| {
-                                this.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .flex_wrap()
-                                        .children(profiles.iter().map(|profile| {
-                                            let profile_for_click = profile.clone();
-                                            let selected = *profile == assigned_profile;
-                                            Button::new(
-                                                format!("assign-folder-{profile}"),
-                                                profile.clone(),
-                                            )
-                                            .style(if selected {
-                                                ButtonStyle::Filled
-                                            } else {
-                                                ButtonStyle::Outlined
-                                            })
-                                            .label_size(LabelSize::Small)
-                                            .on_click(cx.listener(
-                                                move |this, _, _window, cx| {
-                                                    this.assign_current_folder(
-                                                        &profile_for_click,
-                                                        cx,
-                                                    );
-                                                },
-                                            ))
-                                        })),
-                                )
+                                this.child(h_flex().gap_1().flex_wrap().children(
+                                    profiles.iter().map(|profile| {
+                                        let profile_for_click = profile.clone();
+                                        let selected = *profile == assigned_profile;
+                                        Button::new(
+                                            format!("assign-folder-{profile}"),
+                                            profile.clone(),
+                                        )
+                                        .style(if selected {
+                                            ButtonStyle::Filled
+                                        } else {
+                                            ButtonStyle::Outlined
+                                        })
+                                        .label_size(LabelSize::Small)
+                                        .on_click(
+                                            cx.listener(move |this, _, _window, cx| {
+                                                this.assign_current_folder(&profile_for_click, cx);
+                                            }),
+                                        )
+                                    }),
+                                ))
                             }),
                     )
                     .child(
@@ -225,16 +218,16 @@ impl Render for ProfileModal {
                                     .gap_2()
                                     .justify_between()
                                     .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .child(Label::new(profile.clone()))
-                                            .when(is_current, |this| {
+                                        h_flex().gap_1().child(Label::new(profile.clone())).when(
+                                            is_current,
+                                            |this| {
                                                 this.child(
                                                     Label::new("current")
                                                         .size(LabelSize::Small)
                                                         .color(Color::Muted),
                                                 )
-                                            }),
+                                            },
+                                        ),
                                     )
                                     .child(
                                         h_flex()
