@@ -248,11 +248,43 @@ fn main() {
     // forked build shares settings, logs and the thread database with an
     // installed stable Zed, and saving a thread here rewrites one there.
     let headless = headless_requested(args.headless);
+    let profile = args
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            args.user_data_dir
+                .as_deref()
+                .and_then(|dir| paths::profile_from_data_dir(std::path::Path::new(dir)))
+        });
+    if let Some(profile) = profile.as_deref()
+        && !paths::is_valid_profile_name(profile)
+    {
+        eprintln!("Invalid profile name {profile:?}: use letters, digits, '-', '_' or '.'");
+        process::exit(1);
+    }
+    paths::set_profile(profile.clone());
     let mut restart_arguments = if let Some(directory) = args.user_data_dir.as_deref() {
         let directory = paths::set_custom_data_dir(directory);
         vec![
             std::ffi::OsString::from("--user-data-dir"),
             directory.as_os_str().to_owned(),
+        ]
+    } else if let Some(profile) = profile.as_deref() {
+        let app_name = if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable
+        {
+            release_channel::RELEASE_CHANNEL.display_name()
+        } else {
+            paths::APP_NAME
+        };
+        let base = paths::platform_data_dir_for(app_name);
+        let directory = paths::profile_data_dir(&base, profile);
+        let directory = paths::set_custom_data_dir(directory.to_string_lossy().as_ref());
+        vec![
+            std::ffi::OsString::from("--profile"),
+            std::ffi::OsString::from(profile),
         ]
     } else {
         if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
@@ -260,6 +292,12 @@ fn main() {
         }
         Vec::new()
     };
+    if let Some(profile) = profile.as_deref()
+        && args.user_data_dir.is_some()
+    {
+        restart_arguments.push(std::ffi::OsString::from("--profile"));
+        restart_arguments.push(std::ffi::OsString::from(profile));
+    }
     if headless {
         restart_arguments.push(std::ffi::OsString::from("--headless"));
     }
@@ -2237,6 +2275,12 @@ struct Args {
     /// On Windows, the default is `%LOCALAPPDATA%\Zed`.
     #[arg(long, value_name = "DIR", verbatim_doc_comment)]
     user_data_dir: Option<String>,
+
+    /// Use a named profile with its own settings, credentials, threads, and remote pairing.
+    ///
+    /// Profiles live under `<data dir>/profiles/<name>` and can run side by side.
+    #[arg(long, value_name = "NAME")]
+    profile: Option<String>,
 
     /// The username and WSL distribution to use when opening paths. If not specified,
     /// Zed will attempt to open the paths directly.

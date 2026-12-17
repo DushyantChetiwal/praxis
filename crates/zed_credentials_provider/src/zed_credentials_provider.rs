@@ -55,10 +55,65 @@ fn new(cx: &App) -> Arc<dyn CredentialsProvider> {
         }
     };
 
-    if use_development_provider {
+    let provider: Arc<dyn CredentialsProvider> = if use_development_provider {
         Arc::new(DevelopmentCredentialsProvider::new())
     } else {
         Arc::new(KeychainCredentialsProvider)
+    };
+    match paths::profile() {
+        Some(profile) => Arc::new(ProfileScopedCredentialsProvider {
+            profile: profile.to_owned(),
+            inner: provider,
+        }) as Arc<dyn CredentialsProvider>,
+        None => provider,
+    }
+}
+
+/// Prefixes every credential key with the active profile so two profiles never
+/// read or overwrite each other's keys, even when they share a provider URL.
+struct ProfileScopedCredentialsProvider {
+    profile: String,
+    inner: Arc<dyn CredentialsProvider>,
+}
+
+impl ProfileScopedCredentialsProvider {
+    fn scoped_url(&self, url: &str) -> String {
+        format!("profile:{}|{}", self.profile, url)
+    }
+}
+
+impl CredentialsProvider for ProfileScopedCredentialsProvider {
+    fn read_credentials<'a>(
+        &'a self,
+        url: &'a str,
+        cx: &'a AsyncApp,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<(String, Vec<u8>)>>> + 'a>> {
+        let scoped = self.scoped_url(url);
+        Box::pin(async move { self.inner.read_credentials(&scoped, cx).await })
+    }
+
+    fn write_credentials<'a>(
+        &'a self,
+        url: &'a str,
+        username: &'a str,
+        password: &'a [u8],
+        cx: &'a AsyncApp,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+        let scoped = self.scoped_url(url);
+        Box::pin(async move {
+            self.inner
+                .write_credentials(&scoped, username, password, cx)
+                .await
+        })
+    }
+
+    fn delete_credentials<'a>(
+        &'a self,
+        url: &'a str,
+        cx: &'a AsyncApp,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+        let scoped = self.scoped_url(url);
+        Box::pin(async move { self.inner.delete_credentials(&scoped, cx).await })
     }
 }
 

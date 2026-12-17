@@ -51,6 +51,45 @@ pub const APP_NAME_LOWERCASE: &str = {
 /// The directory will be created if it doesn't exist when set.
 static CUSTOM_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
+/// The active profile name, set once at startup before any path is read.
+static PROFILE: OnceLock<String> = OnceLock::new();
+
+/// Sets the active profile name. Must be called before any path is resolved.
+pub fn set_profile(profile: Option<String>) {
+    if let Some(profile) = profile {
+        let _ = PROFILE.set(profile);
+    }
+}
+
+/// The active profile name, if any.
+pub fn profile() -> Option<&'static str> {
+    PROFILE.get().map(String::as_str)
+}
+
+/// Whether `name` can be used as a profile directory name.
+pub fn is_valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// The data directory for a named profile under `base`.
+pub fn profile_data_dir(base: &Path, profile: &str) -> PathBuf {
+    base.join("profiles").join(profile)
+}
+
+/// Infers a profile name from a data directory laid out as `<base>/profiles/<name>`.
+pub fn profile_from_data_dir(dir: &Path) -> Option<String> {
+    let name = dir.file_name()?.to_str()?;
+    let parent = dir.parent()?;
+    (parent.file_name()?.to_str()? == "profiles" && is_valid_profile_name(name))
+        .then(|| name.to_owned())
+}
+
 /// The resolved data directory, combining custom override or platform defaults.
 /// This is set once and cached for subsequent calls.
 /// On macOS, this is `~/Library/Application Support/Zed`.

@@ -104,6 +104,9 @@ struct Args {
     )]
     #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
     user_data_dir: Option<String>,
+    /// Use a named profile with its own settings, credentials, threads, and remote pairing.
+    #[arg(long, value_name = "NAME")]
+    profile: Option<String>,
     /// The paths to open in Zed (space-separated).
     ///
     /// Use `path:line:column` syntax to open a file at the given line and column.
@@ -508,7 +511,36 @@ fn run() -> Result<()> {
     // The same rule as the app itself: a build that is not the released one keeps
     // its own directories. This has to agree with the app, because the socket the
     // CLI talks to it over lives in that directory.
-    let user_data_dir = args.user_data_dir.clone();
+    let profile = args
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty())
+        .map(str::to_owned);
+    if let Some(profile) = profile.as_deref()
+        && !paths::is_valid_profile_name(profile)
+    {
+        anyhow::bail!("Invalid profile name {profile:?}: use letters, digits, '-', '_' or '.'");
+    }
+    paths::set_profile(profile.clone());
+    let user_data_dir = if let Some(dir) = args.user_data_dir.clone() {
+        Some(dir)
+    } else if let Some(profile) = profile.as_deref() {
+        let app_name = if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable
+        {
+            release_channel::RELEASE_CHANNEL.display_name()
+        } else {
+            paths::APP_NAME
+        };
+        let base = paths::platform_data_dir_for(app_name);
+        Some(
+            paths::profile_data_dir(&base, profile)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    } else {
+        None
+    };
     if let Some(dir) = &user_data_dir {
         paths::set_custom_data_dir(dir);
     } else if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
@@ -1283,12 +1315,19 @@ mod windows {
     use std::path::{Path, PathBuf};
     use std::process::{ExitStatus, Stdio};
 
+    fn instance_key() -> String {
+        match paths::profile() {
+            Some(profile) => format!("{}-profile-{}", app_identifier(), profile),
+            None => app_identifier().to_string(),
+        }
+    }
+
     fn check_single_instance() -> bool {
         let mutex = unsafe {
             CreateMutexW(
                 None,
                 false,
-                &HSTRING::from(format!("{}-Instance-Mutex", app_identifier())),
+                &HSTRING::from(format!("{}-Instance-Mutex", instance_key())),
             )
             .expect("Unable to create instance sync event")
         };
@@ -1343,7 +1382,7 @@ mod windows {
             } else {
                 unsafe {
                     let pipe = CreateFileW(
-                        &HSTRING::from(format!("\\\\.\\pipe\\{}-Named-Pipe", app_identifier())),
+                        &HSTRING::from(format!("\\\\.\\pipe\\{}-Named-Pipe", instance_key())),
                         GENERIC_WRITE.0,
                         FILE_SHARE_MODE::default(),
                         None,

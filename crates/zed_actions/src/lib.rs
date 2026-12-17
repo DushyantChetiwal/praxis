@@ -81,6 +81,8 @@ actions!(
         OpenPerformanceProfiler,
         /// Opens the onboarding view.
         OpenOnboarding,
+        /// Opens a prompt to open a window in another profile.
+        OpenProfilePrompt,
         /// Shows the auto-update notification for testing.
         ShowUpdateNotification,
     ]

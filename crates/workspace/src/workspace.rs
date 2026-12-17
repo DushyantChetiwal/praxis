@@ -7140,6 +7140,11 @@ impl Workspace {
             title.push_str(" ↗");
         }
 
+        if let Some(profile) = paths::profile() {
+            title.push_str(" — ");
+            title.push_str(profile);
+        }
+
         let document_path = active_project_path
             .as_ref()
             .and_then(|path| project.absolute_path(path, cx));

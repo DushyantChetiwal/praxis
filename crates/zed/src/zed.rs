@@ -7,6 +7,7 @@ mod migrate;
 pub(crate) mod move_to_applications;
 mod open_listener;
 mod open_url_modal;
+mod profile_modal;
 mod quick_action_bar;
 mod remote_cli;
 pub mod remote_debug;
@@ -107,8 +108,8 @@ use workspace::{
 use workspace::{CloseProject, CloseWindow, RestoreBanner, with_active_or_new_workspace};
 use workspace::{Pane, notifications::DetachAndPromptErr};
 use zed_actions::{
-    About, GetMerch, OpenAccountSettings, OpenBrowser, OpenDocs, OpenProjectTasks,
-    OpenServerSettings, OpenSettingsFile, OpenStatusPage, OpenZedUrl, Quit,
+    About, GetMerch, OpenAccountSettings, OpenBrowser, OpenDocs, OpenProfilePrompt,
+    OpenProjectTasks, OpenServerSettings, OpenSettingsFile, OpenStatusPage, OpenZedUrl, Quit,
 };
 
 const DOCS_URL: &str = "https://zed.dev/docs/";
@@ -1054,6 +1055,11 @@ fn register_actions(
         .register_action(|workspace, _: &OpenUrlPrompt, window, cx| {
             workspace.toggle_modal(window, cx, |window, cx| {
                 open_url_modal::OpenUrlModal::new(window, cx)
+            });
+        })
+        .register_action(|workspace, _: &OpenProfilePrompt, window, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                profile_modal::ProfileModal::new(window, cx)
             });
         })
         .register_action(|workspace, action: &OpenBrowser, _window, cx| {
