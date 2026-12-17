@@ -79,6 +79,10 @@ pub struct DbThread {
     #[serde(default)]
     pub thinking_effort: Option<String>,
     #[serde(default)]
+    pub thread_only: bool,
+    #[serde(default)]
+    pub profile_downgraded_for_restricted_workspace: bool,
+    #[serde(default)]
     pub draft_prompt: Option<Vec<acp_v2::ContentBlock>>,
     #[serde(default)]
     pub ui_scroll_position: Option<SerializedScrollPosition>,
@@ -187,6 +191,8 @@ impl SharedThread {
             speed: None,
             thinking_enabled: false,
             thinking_effort: None,
+            thread_only: false,
+            profile_downgraded_for_restricted_workspace: false,
             draft_prompt: None,
             ui_scroll_position: None,
             architect_graph: None,
@@ -341,6 +347,7 @@ impl DbThread {
                                 is_error: tool_result.is_error,
                                 content: vec![tool_result.content],
                                 output: tool_result.output,
+                                loaded_tools: Vec::new(),
                             },
                         );
                     }
@@ -384,6 +391,8 @@ impl DbThread {
             speed: None,
             thinking_enabled: false,
             thinking_effort: None,
+            thread_only: false,
+            profile_downgraded_for_restricted_workspace: false,
             draft_prompt: None,
             ui_scroll_position: None,
             architect_graph: None,
@@ -1082,6 +1091,8 @@ mod tests {
             speed: None,
             thinking_enabled: false,
             thinking_effort: None,
+            thread_only: false,
+            profile_downgraded_for_restricted_workspace: false,
             draft_prompt: None,
             ui_scroll_position: None,
             architect_graph: None,

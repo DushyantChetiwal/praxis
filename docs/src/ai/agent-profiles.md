@@ -18,11 +18,17 @@ Praxis includes these built-in profiles:
 - `Ask`: focuses on read-only codebase questions.
 - `Minimal`: uses no project tools.
 
-Planning is not a profile. A native-agent thread switches between [Plan and Build modes](./architect.md#plan-and-build-modes) as the task needs. Plan mode permits only tools classified as local or external reads, plus plan updates, regardless of whether the active profile also enables mutating or executable tools.
+Planning is not a profile. A native-agent thread switches between [Plan and Build modes](./architect.md#plan-and-build-modes) as the task needs. Plan mode permits only read-only tools, and Build mode permits the tools the active profile enables.
 
 ## Untrusted Projects {#untrusted-projects}
 
-Until you trust a project, the built-in profiles offer the agent no tools, and a profile you wrote or changed offers only the tools that are safe in an untrusted project. The agent panel shows a **Restricted Mode** button while this applies; click it to trust the project. This is checked on every message, so a thread you started before trusting the project gets its tools back with your next message.
+Until you trust a project, the built-in profiles offer the agent no tools, and a profile you wrote or changed offers only the tools that are safe in an untrusted project.
+
+## Switch Profiles {#switch-profiles}
+
+Picking a profile in the [Agent Panel](./agent-panel.md) also saves it as `agent.default_profile`, so new threads start with it. To change it for the current thread only, pick it with {#kb menu::SecondaryConfirm}; see [Changing Models](./agent-panel.md#changing-models).
+
+Cycling profiles with {#kb agent::CycleModeSelector} only changes the current thread.
 
 ## Configure Profiles {#configure-profiles}
 

@@ -235,6 +235,11 @@ impl TerminalToolTest {
                 restricted: false,
                 plan_mode: false,
                 plan: None,
+                shell: util::shell::ShellKind::new(
+                    &util::get_default_system_shell_preferring_bash(),
+                    cfg!(windows),
+                )
+                .to_string(),
             };
             template.render(&Templates::new())?
         };

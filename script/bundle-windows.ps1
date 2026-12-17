@@ -110,6 +110,65 @@ function InitializeBundleEnvironment {
     $env:RELEASE_CHANNEL = $env:ZED_RELEASE_CHANNEL
 }
 
+$appExeName = "Zed"
+$appSetupName = "Zed-$Architecture"
+$appPublisher = "Zed Industries"
+$appPublisherUrl = "https://www.zed.dev/"
+$appSupportUrl = "https://www.zed.dev/"
+$appUpdatesUrl = "https://www.zed.dev/"
+$licenseFile = "script\terms\terms.rtf"
+switch ($channel) {
+    "stable" {
+        $appId = "{{2DB0DA96-CA55-49BB-AF4F-64AF36A86712}"
+        $appIconName = "app-icon"
+        $appName = "Zed"
+        $appMutex = "Zed-Stable-Instance-Mutex"
+        $regValueName = "Zed"
+        $appUserId = "ZedIndustries.Zed"
+        $appShellNameShort = "&Zed"
+        $explorerCommandClsid = "6a1f6b13-3b82-48a1-9e06-7bb0a6d0bffd"
+    }
+    "preview" {
+        $appId = "{{F70E4811-D0E2-4D88-AC99-D63752799F95}"
+        $appIconName = "app-icon-preview"
+        $appName = "Zed Preview"
+        $appMutex = "Zed-Preview-Instance-Mutex"
+        $regValueName = "ZedPreview"
+        $appUserId = "ZedIndustries.Zed.Preview"
+        $appShellNameShort = "&Zed Preview"
+        $explorerCommandClsid = "af8e85ea-fb20-4db2-93cf-56513c1ec697"
+    }
+    "nightly" {
+        $appId = "{{1BDB21D3-14E7-433C-843C-9C97382B2FE0}"
+        $appIconName = "app-icon-nightly"
+        $appName = "Zed Nightly"
+        $appMutex = "Zed-Nightly-Instance-Mutex"
+        $regValueName = "ZedNightly"
+        $appUserId = "ZedIndustries.Zed.Nightly"
+        $appShellNameShort = "&Zed Nightly"
+        $explorerCommandClsid = "266f2cfe-1653-42af-b55c-fe3590c83871"
+    }
+    "dev" {
+        $appId = "{{F58CF30B-7BF0-454B-97D7-72EC55F0DE36}"
+        $appIconName = "app-icon-dev"
+        $appName = "Praxis Dev"
+        $appSetupName = "Praxis-$Architecture"
+        $appExeName = "Praxis"
+        # The mutex name here must match release_channel::app_identifier.
+        $appMutex = "Praxis-Dev-Instance-Mutex"
+        $regValueName = "PraxisDev"
+        $appUserId = "DushyantChetiwal.Praxis.Dev"
+        $appShellNameShort = "&Praxis Dev"
+        $appPublisher = "Praxis Contributors"
+        $appPublisherUrl = "https://github.com/DushyantChetiwal/praxis"
+        $appSupportUrl = "https://github.com/DushyantChetiwal/praxis/issues"
+        $appUpdatesUrl = "https://github.com/DushyantChetiwal/praxis/releases"
+        $licenseFile = "script\terms\praxis.rtf"
+        $explorerCommandClsid = $null
+    }
+    default { throw "Can't bundle installer for $channel." }
+}
+
 function CheckEnvironmentVariables {
     if(-not $env:CI) {
         return
@@ -154,8 +213,6 @@ function PrepareForBundle {
     }
     New-Item -Path "$innoDir" -ItemType Directory -Force
     Copy-Item -Path "$env:ZED_WORKSPACE\crates\zed\resources\windows\*" -Destination "$innoDir" -Recurse -Force
-    New-Item -Path "$innoDir\make_appx" -ItemType Directory -Force
-    New-Item -Path "$innoDir\appx" -ItemType Directory -Force
     New-Item -Path "$innoDir\bin" -ItemType Directory -Force
     New-Item -Path "$innoDir\tools" -ItemType Directory -Force
 }
@@ -212,19 +269,6 @@ function BuildZedAndItsFriends {
     Copy-Item -Path ".\$CargoOutDir\zed.exe" -Destination "$innoDir\Zed.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\cli.exe" -Destination "$innoDir\cli.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\auto-update-helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
-    # Build explorer_command_injector.dll
-    switch ($channel) {
-        "stable" {
-            cargo --config .cargo/bundle-config.toml build --profile $CargoProfile --features stable --no-default-features --package explorer_command_injector --target $target
-        }
-        "preview" {
-            cargo --config .cargo/bundle-config.toml build --profile $CargoProfile --features preview --no-default-features --package explorer_command_injector --target $target
-        }
-        default {
-            cargo --config .cargo/bundle-config.toml build --profile $CargoProfile --package explorer_command_injector --target $target
-        }
-    }
-    Copy-Item -Path ".\$CargoOutDir\explorer_command_injector.dll" -Destination "$innoDir\zed_explorer_command_injector.dll" -Force
 }
 
 function BuildRemoteServer {
@@ -256,7 +300,9 @@ function GetBundleDebugSymbols {
         ".\$CargoOutDir\zed.pdb"
         ".\$CargoOutDir\cli.pdb"
         ".\$CargoOutDir\auto_update_helper.pdb"
-        ".\$CargoOutDir\explorer_command_injector.pdb"
+        if ($explorerCommandClsid) {
+            ".\$CargoOutDir\explorer_command.pdb"
+        }
     }
     if ($buildRemoteServer) {
         ".\$CargoOutDir\remote_server.pdb"
@@ -299,30 +345,23 @@ function UploadToSentry {
 }
 
 function MakeAppx {
-    switch ($channel) {
-        "stable" {
-            $manifestFile = "$env:ZED_WORKSPACE\crates\explorer_command_injector\AppxManifest.xml"
-        }
-        "preview" {
-            $manifestFile = "$env:ZED_WORKSPACE\crates\explorer_command_injector\AppxManifest-Preview.xml"
-        }
-        "dev" {
-            $manifestFile = "$env:ZED_WORKSPACE\crates\explorer_command_injector\AppxManifest-Praxis.xml"
-        }
-        default {
-            $manifestFile = "$env:ZED_WORKSPACE\crates\explorer_command_injector\AppxManifest-Nightly.xml"
-        }
+    New-Item -Path "$innoDir\make_appx" -ItemType Directory -Force
+    New-Item -Path "$innoDir\appx" -ItemType Directory -Force
+    Copy-Item -Path "$env:ZED_WORKSPACE\crates\zed\resources\$appIconName.png" -Destination "$innoDir\appx\Logo.png"
+
+    $values = @{
+        PackageName = $appUserId
+        ApplicationId = $regValueName
+        DisplayName = $appName
+        ExplorerCommandClsid = $explorerCommandClsid
     }
-    Copy-Item -Path "$manifestFile" -Destination "$innoDir\make_appx\AppxManifest.xml"
-    if ($channel -eq "dev") {
-        New-Item -Path "$innoDir\make_appx\resources" -ItemType Directory -Force
-        Copy-Item -Path "$env:ZED_WORKSPACE\crates\zed\resources\app-icon-dev.png" -Destination "$innoDir\make_appx\resources\logo_150x150.png" -Force
-        Copy-Item -Path "$env:ZED_WORKSPACE\crates\zed\resources\app-icon-dev.png" -Destination "$innoDir\make_appx\resources\logo_70x70.png" -Force
+    $manifest = Get-Content -Raw -LiteralPath "$innoDir\AppxManifest.xml.in"
+    foreach ($key in $values.Keys) {
+        $manifest = $manifest.Replace("@$key@", $values[$key])
     }
-    # Add makeAppx.exe to Path
+    Set-Content -LiteralPath "$innoDir\make_appx\AppxManifest.xml" -Value $manifest -Encoding utf8
     $sdk = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64"
-    $env:Path += ';' + $sdk
-    makeAppx.exe pack /d "$innoDir\make_appx" /p "$innoDir\zed_explorer_command_injector.appx" /nv
+    & "$sdk\makeappx.exe" pack /d "$innoDir\make_appx" /p "$innoDir\appx\Zed.appx" /nv
 }
 
 function SignZedAndItsFriends {
@@ -330,31 +369,21 @@ function SignZedAndItsFriends {
         return
     }
 
-    $files = "$innoDir\Zed.exe,$innoDir\cli.exe,$innoDir\auto_update_helper.exe,$innoDir\zed_explorer_command_injector.dll,$innoDir\zed_explorer_command_injector.appx"
+    $files = "$innoDir\Zed.exe,$innoDir\cli.exe,$innoDir\auto_update_helper.exe"
+    if ($explorerCommandClsid) {
+        $files += ",$innoDir\appx\explorer_command.dll,$innoDir\appx\Zed.appx"
+    }
     & "$innoDir\sign.ps1" $files
 }
 
-function DownloadAMDGpuServices {
-    # If you update the AGS SDK version, please also update the version in `crates/gpui/src/platform/windows/directx_renderer.rs`
-    $url = "https://codeload.github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/zip/refs/tags/v6.3.0"
-    $zipPath = ".\AGS_SDK_v6.3.0.zip"
-    # Download the AGS SDK zip file
-    Invoke-WebRequest -Uri $url -OutFile $zipPath
-    # Extract the AGS SDK zip file
-    Expand-Archive -Path $zipPath -DestinationPath "." -Force
-}
-
 function DownloadConpty {
-    # TODO: Switch back to the stable channel once Microsoft finally decides to publish v1.26
-    $url = "https://github.com/microsoft/terminal/releases/download/v1.25.1912.0/Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg"
-    $zipPath = ".\Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg"
+    $url = "https://github.com/microsoft/terminal/releases/download/v1.25.3131.0/Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg"
+    $zipPath = ".\Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg"
     Invoke-WebRequest -Uri $url -OutFile $zipPath
     Expand-Archive -Path $zipPath -DestinationPath ".\conpty" -Force
 }
 
 function CollectFiles {
-    Move-Item -Path "$innoDir\zed_explorer_command_injector.appx" -Destination "$innoDir\appx\zed_explorer_command_injector.appx" -Force
-    Move-Item -Path "$innoDir\zed_explorer_command_injector.dll" -Destination "$innoDir\appx\zed_explorer_command_injector.dll" -Force
     $cliName = if ($channel -eq "dev") { "praxis" } else { "zed" }
     Move-Item -Path "$innoDir\cli.exe" -Destination "$innoDir\bin\$cliName.exe" -Force
     Move-Item -Path "$innoDir\zed.sh" -Destination "$innoDir\bin\$cliName" -Force
@@ -367,7 +396,6 @@ function CollectFiles {
     else {
         New-Item -Type Directory -Path "$innoDir\x64" -Force
         New-Item -Type Directory -Path "$innoDir\arm64" -Force
-        Move-Item -Path ".\AGS_SDK-6.3.0\ags_lib\lib\amd_ags_x64.dll" -Destination "$innoDir\amd_ags_x64.dll" -Force
         Move-Item -Path ".\conpty\build\native\runtimes\x64\OpenConsole.exe" -Destination "$innoDir\x64\OpenConsole.exe" -Force
         Move-Item -Path ".\conpty\build\native\runtimes\arm64\OpenConsole.exe" -Destination "$innoDir\arm64\OpenConsole.exe" -Force
         Move-Item -Path ".\conpty\runtimes\win-x64\native\conpty.dll" -Destination "$innoDir\conpty.dll" -Force
@@ -376,78 +404,6 @@ function CollectFiles {
 
 function BuildInstaller {
     $issFilePath = "$innoDir\zed.iss"
-    $appPublisher = "Zed Industries"
-    $appPublisherUrl = "https://www.zed.dev/"
-    $appSupportUrl = "https://www.zed.dev/"
-    $appUpdatesUrl = "https://www.zed.dev/"
-    $licenseFile = "script\terms\terms.rtf"
-    switch ($channel) {
-        "stable" {
-            $appId = "{{2DB0DA96-CA55-49BB-AF4F-64AF36A86712}"
-            $appIconName = "app-icon"
-            $appName = "Zed"
-            $appDisplayName = "Zed"
-            $appSetupName = "Zed-$Architecture"
-            # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Stable-Instance-Mutex"
-            $appExeName = "Zed"
-            $regValueName = "Zed"
-            $appUserId = "ZedIndustries.Zed"
-            $appShellNameShort = "Z&ed"
-            $appAppxPackageName = "ZedIndustries.Zed"
-        }
-        "preview" {
-            $appId = "{{F70E4811-D0E2-4D88-AC99-D63752799F95}"
-            $appIconName = "app-icon-preview"
-            $appName = "Zed Preview"
-            $appDisplayName = "Zed Preview"
-            $appSetupName = "Zed-$Architecture"
-            # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Preview-Instance-Mutex"
-            $appExeName = "Zed"
-            $regValueName = "ZedPreview"
-            $appUserId = "ZedIndustries.Zed.Preview"
-            $appShellNameShort = "Z&ed Preview"
-            $appAppxPackageName = "ZedIndustries.Zed.Preview"
-        }
-        "nightly" {
-            $appId = "{{1BDB21D3-14E7-433C-843C-9C97382B2FE0}"
-            $appIconName = "app-icon-nightly"
-            $appName = "Zed Nightly"
-            $appDisplayName = "Zed Nightly"
-            $appSetupName = "Zed-$Architecture"
-            # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Nightly-Instance-Mutex"
-            $appExeName = "Zed"
-            $regValueName = "ZedNightly"
-            $appUserId = "ZedIndustries.Zed.Nightly"
-            $appShellNameShort = "Z&ed Editor Nightly"
-            $appAppxPackageName = "ZedIndustries.Zed.Nightly"
-        }
-        "dev" {
-            $appId = "{{F58CF30B-7BF0-454B-97D7-72EC55F0DE36}"
-            $appIconName = "app-icon-dev"
-            $appName = "Praxis Dev"
-            $appDisplayName = "Praxis Dev"
-            $appSetupName = "Praxis-$Architecture"
-            # The mutex name here must match release_channel::app_identifier.
-            $appMutex = "Praxis-Dev-Instance-Mutex"
-            $appExeName = "Praxis"
-            $regValueName = "PraxisDev"
-            $appUserId = "DushyantChetiwal.Praxis.Dev"
-            $appShellNameShort = "&Praxis Dev"
-            $appAppxPackageName = "DushyantChetiwal.Praxis.Dev"
-            $appPublisher = "Praxis Contributors"
-            $appPublisherUrl = "https://github.com/DushyantChetiwal/praxis"
-            $appSupportUrl = "https://github.com/DushyantChetiwal/praxis/issues"
-            $appUpdatesUrl = "https://github.com/DushyantChetiwal/praxis/releases"
-            $licenseFile = "script\terms\praxis.rtf"
-        }
-        default {
-            Write-Error "can't bundle installer for $channel."
-            exit 1
-        }
-    }
 
     # Windows runner 2022 default has iscc in PATH, https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md
     # Currently, we are using Windows 2022 runner.
@@ -460,7 +416,7 @@ function BuildInstaller {
         "OutputDir"      = "$env:ZED_WORKSPACE\target"
         "AppSetupName"   = $appSetupName
         "AppName"        = $appName
-        "AppDisplayName" = $appDisplayName
+        "AppDisplayName" = $appName
         "AppPublisher"   = $appPublisher
         "AppPublisherUrl" = $appPublisherUrl
         "AppSupportUrl"  = $appSupportUrl
@@ -474,10 +430,12 @@ function BuildInstaller {
         "AppUserId"      = $appUserId
         "Version"        = "$env:RELEASE_VERSION"
         "SourceDir"      = "$env:ZED_WORKSPACE"
-        "AppxPackageName" = $appAppxPackageName
     }
 
     $defs = @()
+    if ($explorerCommandClsid) {
+        $defs += "/dWithExplorerExtension"
+    }
     foreach ($key in $definitions.Keys) {
         $defs += "/d$key=`"$($definitions[$key])`""
     }
@@ -516,6 +474,10 @@ function InvokeBundlePipeline {
         BuildRemoteServer
     }
     if ($buildDesktop) {
+        if ($explorerCommandClsid) {
+            cargo --config .cargo/bundle-config.toml build --profile $CargoProfile --features $channel --no-default-features --package explorer_command --target $target
+            Copy-Item -Path ".\$CargoOutDir\explorer_command.dll" -Destination "$innoDir\appx\explorer_command.dll" -Force
+        }
         MakeAppx
         SignZedAndItsFriends
     }

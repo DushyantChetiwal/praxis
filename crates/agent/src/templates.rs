@@ -68,7 +68,7 @@ pub struct SystemPromptTemplate<'a> {
     /// section describes the right one rather than advertising a `$TMPDIR`
     /// that doesn't behave as stated.
     pub is_linux: bool,
-    /// Whether sandboxed terminal commands run through WSL on Windows.
+    /// Whether the host is Windows.
     pub is_windows: bool,
     /// Whether the project is untrusted, which withholds some or all of the
     /// thread's tools until the user trusts it.
@@ -84,6 +84,8 @@ pub struct SystemPromptTemplate<'a> {
     /// own chat, rules, recorded results. It also cannot reuse a step's id
     /// without knowing it, and ids are what keep a step's history attached to it.
     pub plan: Option<String>,
+    /// The shell terminal commands run in.
+    pub shell: String,
 }
 
 impl Template for SystemPromptTemplate<'_> {
@@ -214,7 +216,7 @@ mod tests {
     #[test]
     fn test_system_prompt_template() {
         let project = prompt_store::ProjectContext::default();
-        let template = SystemPromptTemplate {
+        let mut template = SystemPromptTemplate {
             project: &project,
             available_tools: vec!["echo".into()],
             model_name: Some("test-model".to_string()),
@@ -227,6 +229,7 @@ mod tests {
             restricted: false,
             plan_mode: false,
             plan: None,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -428,6 +431,40 @@ mod tests {
     }
 
     #[test]
+    fn test_system_prompt_renders_grep_and_find_path_tools() {
+        let project = prompt_store::ProjectContext::default();
+        let mut template = SystemPromptTemplate {
+            project: &project,
+            available_tools: vec!["echo".into()],
+            model_name: Some("test-model".to_string()),
+            workhorse_model: None,
+            date: "2026-01-01".to_string(),
+            user_agents_md: None,
+            sandboxing: false,
+            is_linux: false,
+            is_windows: false,
+            restricted: false,
+            plan_mode: false,
+            plan: None,
+            shell: "bash".to_string(),
+        };
+        let templates = Templates::new();
+
+        for (available_tools, expect_grep, expect_find_path) in [
+            (vec![], false, false),
+            (vec!["echo".into()], false, false),
+            (vec!["grep".into()], true, false),
+            (vec!["find_path".into()], false, true),
+            (vec!["grep".into(), "find_path".into()], true, true),
+        ] {
+            template.available_tools = available_tools;
+            let rendered = template.render(&templates).unwrap();
+            assert_eq!(rendered.contains("`grep`"), expect_grep);
+            assert_eq!(rendered.contains("`find_path`"), expect_find_path);
+        }
+    }
+
+    #[test]
     fn test_system_prompt_renders_user_agents_md_before_project_rules() {
         use prompt_store::{ProjectContext, RulesFileContext, WorktreeContext};
         use util::rel_path::RelPath;
@@ -455,6 +492,7 @@ mod tests {
             restricted: false,
             plan_mode: false,
             plan: None,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -488,6 +526,7 @@ mod tests {
             restricted: false,
             plan_mode: false,
             plan: None,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -525,6 +564,7 @@ mod tests {
             restricted: false,
             plan_mode: false,
             plan: None,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -572,6 +612,7 @@ mod tests {
             restricted: false,
             plan_mode: false,
             plan: None,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -609,14 +650,14 @@ mod tests {
             restricted: false,
             plan_mode: false,
             plan: None,
+            shell: "powershell".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
 
-        assert!(rendered.contains("commands run inside WSL under Bubblewrap"));
-        assert!(rendered.contains("Protected Git metadata remains read-only"));
-        assert!(rendered.contains("do not use this on Windows"));
-        assert!(rendered.contains("such requests are rejected"));
+        assert!(rendered.contains("inside a Windows AppContainer sandbox"));
+        assert!(rendered.contains("`.git` directories remain protected"));
+        assert!(rendered.contains("Host-scoped network access works through an HTTP/HTTPS proxy"));
         assert!(rendered.contains("allow_all_hosts: true"));
         assert!(rendered.contains("git --no-optional-locks status"));
         // Out-of-project `create_directory` grants aren't supported on Windows,
@@ -643,6 +684,7 @@ mod tests {
             restricted: false,
             plan_mode: false,
             plan: None,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -669,6 +711,7 @@ mod tests {
             restricted: false,
             plan_mode: false,
             plan: None,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -693,6 +736,7 @@ mod tests {
             restricted: false,
             plan_mode: false,
             plan: None,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
@@ -715,6 +759,7 @@ mod tests {
             restricted: false,
             plan_mode: false,
             plan: None,
+            shell: "bash".to_string(),
         };
         let templates = Templates::new();
         let rendered = template.render(&templates).unwrap();
