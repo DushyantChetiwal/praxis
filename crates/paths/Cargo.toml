@@ -19,4 +19,6 @@ doctest = false
 const_format.workspace = true
 dirs.workspace = true
 ignore.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 util.workspace = true

@@ -1058,8 +1058,9 @@ fn register_actions(
             });
         })
         .register_action(|workspace, _: &OpenProfilePrompt, window, cx| {
+            let workspace_handle = workspace.downgrade();
             workspace.toggle_modal(window, cx, |window, cx| {
-                profile_modal::ProfileModal::new(window, cx)
+                profile_modal::ProfileModal::new(workspace_handle.clone(), window, cx)
             });
         })
         .register_action(|workspace, action: &OpenBrowser, _window, cx| {

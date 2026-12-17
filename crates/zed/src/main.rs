@@ -266,6 +266,18 @@ fn main() {
         process::exit(1);
     }
     paths::set_profile(profile.clone());
+    if let Some(dir) = args.user_data_dir.as_deref() {
+        let dir = std::path::Path::new(dir);
+        if dir
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            == Some("profiles")
+            && let Some(base) = dir.parent().and_then(|parent| parent.parent())
+        {
+            paths::set_base_data_dir(base.to_path_buf());
+        }
+    }
     let mut restart_arguments = if let Some(directory) = args.user_data_dir.as_deref() {
         let directory = paths::set_custom_data_dir(directory);
         vec![
@@ -280,6 +292,7 @@ fn main() {
                 paths::APP_NAME
             };
         let base = paths::platform_data_dir_for(app_name);
+        paths::set_base_data_dir(base.clone());
         let directory = paths::profile_data_dir(&base, profile);
         let directory = paths::set_custom_data_dir(directory.to_string_lossy().as_ref());
         vec![

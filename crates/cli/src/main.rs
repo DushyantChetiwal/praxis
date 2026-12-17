@@ -533,6 +533,7 @@ fn run() -> Result<()> {
                 paths::APP_NAME
             };
         let base = paths::platform_data_dir_for(app_name);
+        paths::set_base_data_dir(base.clone());
         Some(
             paths::profile_data_dir(&base, profile)
                 .to_string_lossy()
@@ -762,6 +763,33 @@ fn run() -> Result<()> {
         args.dev_server_token.is_none(),
         "Dev servers were removed in v0.157.x please upgrade to SSH remoting: https://zed.dev/docs/remote-development"
     );
+
+    // Route folders assigned to another profile to that profile's process.
+    let current_profile = paths::profile().unwrap_or(paths::DEFAULT_PROFILE).to_owned();
+    let registry = paths::ProfilesRegistry::load();
+    let mut routed = false;
+    let mut remaining_paths = Vec::new();
+    for path in paths {
+        let folder = Path::new(&path);
+        if folder.is_dir()
+            && let Some(profile) = registry.profile_for_folder(folder)
+            && profile != current_profile.as_str()
+        {
+            let mut command = std::process::Command::new(app.path());
+            if profile != paths::DEFAULT_PROFILE {
+                command.arg("--profile").arg(profile);
+            }
+            command.arg(&path);
+            command.spawn()?;
+            routed = true;
+        } else {
+            remaining_paths.push(path);
+        }
+    }
+    paths = remaining_paths;
+    if routed && paths.is_empty() && urls.is_empty() && diff_paths.is_empty() {
+        return Ok(());
+    }
 
     rayon::ThreadPoolBuilder::new()
         .num_threads(4)

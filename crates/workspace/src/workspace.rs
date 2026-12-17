@@ -970,6 +970,10 @@ pub fn prompt_for_open_path_and_open(
         else {
             return;
         };
+        let paths = route_paths_to_assigned_profiles(paths);
+        if paths.is_empty() {
+            return;
+        }
         if !open_in_new_window {
             let is_local = workspace
                 .read_with(cx, |workspace, cx| workspace.project().read(cx).is_local())
@@ -11961,6 +11965,51 @@ pub fn open_workspace_by_id(
 
         Ok(window)
     })
+}
+
+/// Opens a new Praxis window in `profile`, optionally at `folder`.
+///
+/// The default profile runs without `--profile`, matching a normal launch.
+pub fn open_profile_process(profile: &str, folder: Option<&Path>) -> std::io::Result<()> {
+    let executable = std::env::current_exe()?;
+    let mut command = std::process::Command::new(executable);
+    if profile != paths::DEFAULT_PROFILE {
+        command.arg("--profile").arg(profile);
+    }
+    if let Some(folder) = folder {
+        command.arg(folder);
+    }
+    command.spawn().map(|_| ())
+}
+
+/// Opens directories assigned to another profile in that profile's process,
+/// returning the paths that should be opened in the current profile.
+pub fn route_paths_to_assigned_profiles(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let current_profile = paths::profile().unwrap_or(paths::DEFAULT_PROFILE);
+    let registry = paths::ProfilesRegistry::load();
+    let mut remaining = Vec::new();
+    for path in paths {
+        if path.is_dir()
+            && let Some(profile) = registry.profile_for_folder(&path)
+            && profile != current_profile
+        {
+            if let Err(error) = open_profile_process(profile, Some(&path)) {
+                log::error!("Failed to open folder in profile {profile}: {error}");
+                remaining.push(path);
+            }
+        } else {
+            remaining.push(path);
+        }
+    }
+    remaining
+}
+
+/// String-based variant of [`route_paths_to_assigned_profiles`] for CLI requests.
+pub fn route_path_strings_to_assigned_profiles(paths: Vec<String>) -> Vec<String> {
+    route_paths_to_assigned_profiles(paths.into_iter().map(PathBuf::from).collect())
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect()
 }
 
 pub fn open_paths(

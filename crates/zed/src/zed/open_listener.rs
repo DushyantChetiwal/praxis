@@ -645,6 +645,12 @@ pub async fn handle_cli_request(
                 return;
             }
 
+            let paths = workspace::route_path_strings_to_assigned_profiles(paths);
+            if paths.is_empty() && diff_paths.is_empty() {
+                responses.send(CliResponse::Exit { status: 0 }).log_err();
+                return;
+            }
+
             if open_behavior == cli::OpenBehavior::Default {
                 match resolve_open_behavior(
                     &paths,
