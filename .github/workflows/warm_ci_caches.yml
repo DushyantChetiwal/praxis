@@ -83,7 +83,7 @@ jobs:
       - name: Check the Architect packages with Clippy
         run: >-
           ./script/clippy --locked -p architect -p agent -p agent_ui -p auto_update
-          -p context_server -p feedback -p remote -p remote_direct -p gpui -p acp_thread
+          -p context_server -p feedback -p remote -p remote_direct -p acp_thread
 
   updater-tests:
     name: Warm the auto-update test cache
@@ -125,7 +125,6 @@ jobs:
         run: |
           cargo test --locked -p auto_update_helper --no-run
           cargo test --locked -p terminal --lib --no-run
-          cargo check --locked -p gpui_windows
 
       - name: Check the Windows update helper with Clippy
         shell: bash

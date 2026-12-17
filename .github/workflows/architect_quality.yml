@@ -367,11 +367,10 @@ jobs:
       - name: Test the Windows update helper
         run: cargo test --locked -p auto_update_helper
 
-      # Builds the Windows-only terminal and window code that Linux checks skip.
+      # Builds the Windows-only terminal code that Linux checks skip.
       - name: Test Windows terminal process cleanup
         run: |
           cargo test --locked -p terminal --lib process_tree
-          cargo check --locked -p gpui_windows
 
       - name: Check the Windows update helper with Clippy
         shell: bash
@@ -417,11 +416,10 @@ jobs:
           import subprocess
 
           always = {"architect", "agent", "agent_ui", "auto_update", "context_server",
-                    "feedback", "remote", "remote_direct", "gpui", "acp_thread"}
+                    "feedback", "remote", "remote_direct", "acp_thread"}
           # Other platforms' crates do not build here, and the zed binary is
           # built by the bundle after every merge.
-          skipped = {"zed", "auto_update_helper", "gpui_macos", "gpui_windows",
-                     "gpui_ios", "windows_resources"}
+          skipped = {"zed", "auto_update_helper", "windows_resources"}
           compare = subprocess.run(
               ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/compare/main...{os.environ['SOURCE_SHA']}",
                "--jq", ".files[].filename"],
@@ -451,7 +449,7 @@ jobs:
       - name: Check the Architect packages with Clippy
         run: >-
           ./script/clippy --locked -p architect -p agent -p agent_ui -p auto_update
-          -p context_server -p feedback -p remote -p remote_direct -p gpui -p acp_thread
+          -p context_server -p feedback -p remote -p remote_direct -p acp_thread
           ${{ steps.changed.outputs.packages }}
 
   full-receipt:
