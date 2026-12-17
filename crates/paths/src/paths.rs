@@ -170,9 +170,7 @@ impl ProfilesRegistry {
         let folder = normalize_folder_key(folder);
         self.folders
             .iter()
-            .filter(|(key, _)| {
-                folder == key.as_str() || folder.starts_with(&format!("{key}/"))
-            })
+            .filter(|(key, _)| folder == key.as_str() || folder.starts_with(&format!("{key}/")))
             .max_by_key(|(key, _)| key.len())
             .map(|(_, profile)| profile.as_str())
     }

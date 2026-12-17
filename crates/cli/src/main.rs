@@ -768,7 +768,9 @@ fn run() -> Result<()> {
     );
 
     // Route folders assigned to another profile to that profile's process.
-    let current_profile = paths::profile().unwrap_or(paths::DEFAULT_PROFILE).to_owned();
+    let current_profile = paths::profile()
+        .unwrap_or(paths::DEFAULT_PROFILE)
+        .to_owned();
     let registry = paths::ProfilesRegistry::load();
     let mut routed = false;
     let mut remaining_paths = Vec::new();
