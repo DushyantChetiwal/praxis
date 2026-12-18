@@ -148,10 +148,8 @@ impl AskQuestionTool {
             }
         };
         acp::CreateElicitationResponse::new(acp::ElicitationAction::Accept(
-            acp::ElicitationAcceptAction::new().content(IndexMap::from([(
-                ANSWER_FIELD.to_string(),
-                value,
-            )])),
+            acp::ElicitationAcceptAction::new()
+                .content(IndexMap::from([(ANSWER_FIELD.to_string(), value)])),
         ))
     }
 
