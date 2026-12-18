@@ -8948,10 +8948,11 @@ impl AcpThread {
         }
         // A v1 parent can act on a child's results after its own prompt response. An
         // explicit stop still names the parent; starting a new prompt is not such a stop.
-        if self.running_turn.is_some()
-            || (matches!(permission_outcome, RequestPermissionOutcome::Cancelled)
-                && self.connection.announces_subagents()
-                && !self.subagents.is_empty())
+        if self.running_turn.is_some() {
+            self.cancel_connection_turn(&permission_outcome, cx)?;
+        } else if matches!(permission_outcome, RequestPermissionOutcome::Cancelled)
+            && self.connection.announces_subagents()
+            && !self.subagents.is_empty()
         {
             self.connection.cancel(self.session_id(), cx)?;
         }
