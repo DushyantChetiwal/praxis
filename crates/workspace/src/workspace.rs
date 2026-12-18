@@ -12219,6 +12219,10 @@ pub fn open_workspace_by_id(
 /// Opens a new Praxis window in `profile`, optionally at `folder`.
 ///
 /// The default profile runs without `--profile`, matching a normal launch.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "spawning a new profile process does not wait for it"
+)]
 pub fn open_profile_process(profile: &str, folder: Option<&Path>) -> std::io::Result<()> {
     let executable = std::env::current_exe()?;
     let mut command = std::process::Command::new(executable);
