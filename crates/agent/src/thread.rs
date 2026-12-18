@@ -10927,6 +10927,7 @@ mod tests {
             tool_use_id: LanguageModelToolUseId::from("fetch-1"),
             tool_name: "fetch".into(),
             is_error: false,
+            loaded_tools: Vec::new(),
             content: vec![LanguageModelToolResultContent::Text(text.into())],
             output: None,
         };
@@ -10940,6 +10941,7 @@ mod tests {
         let mut small = LanguageModelToolResult {
             content: vec![LanguageModelToolResultContent::Text("short".into())],
             ..result
+            loaded_tools: Vec::new(),
         };
         cap_tool_result(&mut small);
         assert_eq!(small.text_contents(), "short");
@@ -13304,6 +13306,7 @@ mod tests {
                         tool_use_id: tool_use_id.clone(),
                         tool_name: "read_file".into(),
                         is_error: false,
+                        loaded_tools: Vec::new(),
                         content: vec![LanguageModelToolResultContent::Text(
                             "pub const RETRY_LIMIT: usize = 7;".into(),
                         )],
@@ -13375,6 +13378,7 @@ mod tests {
             tool_use_id: tool_use_id.clone(),
             tool_name: tool_use.name.clone(),
             is_error: false,
+            loaded_tools: Vec::new(),
             content: vec![content],
             output,
         };
@@ -14313,6 +14317,7 @@ mod tests {
                         tool_use_id: tool_use_id.clone(),
                         tool_name: DeferredReplayTool::NAME.into(),
                         is_error: false,
+                        loaded_tools: Vec::new(),
                         content: vec!["file contents".into()],
                         output: Some(json!("file contents")),
                     },
@@ -14381,6 +14386,7 @@ mod tests {
                 tool_use_id: LanguageModelToolUseId::from("read"),
                 tool_name: tool_name.into(),
                 is_error: false,
+                loaded_tools: Vec::new(),
                 content,
                 output: Some(raw.clone()),
             }
@@ -14586,6 +14592,7 @@ mod tests {
                         tool_use_id,
                         tool_name: ReadFileTool::NAME.into(),
                         is_error: false,
+                        loaded_tools: Vec::new(),
                         content: vec!["fn main() {}".into()],
                         output: None,
                     },
@@ -14619,6 +14626,7 @@ mod tests {
             tool_use_id: LanguageModelToolUseId::from("edit"),
             tool_name: tool_name.into(),
             is_error: false,
+            loaded_tools: Vec::new(),
             content: vec!["Edited root/file.rs successfully".into()],
             output: Some(output),
         };

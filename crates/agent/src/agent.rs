@@ -6951,6 +6951,7 @@ mod internal_tests {
                         tool_use_id,
                         tool_name: crate::ReadFileTool::NAME.into(),
                         is_error: false,
+                        loaded_tools: Vec::new(),
                         content: vec![file.clone()],
                         output: Some(serde_json::to_value(&file).expect("raw output")),
                     },
@@ -14283,7 +14284,7 @@ mod internal_tests {
                 &elicitation_id,
                 acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
                     acp_v2::ElicitationAcceptAction::new().content(
-                        std::collections::BTreeMap::from([(
+                        agent_client_protocol::schema::IndexMap::from([(
                             "answer".to_string(),
                             acp_v2::ElicitationContentValue::from("postgres"),
                         )]),

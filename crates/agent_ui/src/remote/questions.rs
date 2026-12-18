@@ -343,7 +343,7 @@ mod tests {
         ));
 
         let recommendation = acp::CreateElicitationResponse::new(acp::ElicitationAction::Accept(
-            acp::ElicitationAcceptAction::new().content(std::collections::BTreeMap::from([(
+            acp::ElicitationAcceptAction::new().content(IndexMap::from([(
                 "answer".into(),
                 acp::ElicitationContentValue::String("default".into()),
             )])),

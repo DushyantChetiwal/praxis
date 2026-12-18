@@ -16687,7 +16687,10 @@ mod tests {
                         ),
                         acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
                             acp_v2::ElicitationAcceptAction::new().content(
-                                std::collections::BTreeMap::from([("answer".into(), answer)]),
+                                agent_client_protocol::schema::IndexMap::from([(
+                                    "answer".into(),
+                                    answer,
+                                )]),
                             ),
                         )),
                         "PostgreSQL".into(),

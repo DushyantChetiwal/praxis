@@ -1392,7 +1392,7 @@ mod tests {
         let http_client = Arc::new(BlockedHttpClient);
         let languages = Arc::new(language::LanguageRegistry::new(server_cx.executor()));
         let proxy = Arc::new(ExtensionHostProxy::new());
-        let headless_state = |session, cx: &mut App| HeadlessAppState {
+        let headless_state = |session, cx: &mut gpui::App| HeadlessAppState {
             session: session.clone(),
             fs: remote_fs.clone(),
             http_client: http_client.clone(),

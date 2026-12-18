@@ -144,6 +144,7 @@ mod tests {
                 restricted: false,
                 plan_mode: false,
                 plan: None,
+                shell: "bash".to_string(),
             }
             .render(&templates)
             .unwrap();
@@ -194,6 +195,7 @@ mod tests {
                 restricted: false,
                 plan_mode: false,
                 plan: None,
+                shell: "bash".to_string(),
             }
             .render(&templates)
             .unwrap();
@@ -265,6 +267,7 @@ mod tests {
             restricted: false,
             plan_mode: false,
             plan: Some("- schema — \"Define schema\" [locked: settled, do not rewrite]".into()),
+            shell: "bash".to_string(),
         };
 
         let rendered = template.render(&Templates::new()).unwrap();
@@ -297,6 +300,7 @@ mod tests {
             restricted: false,
             plan_mode: false,
             plan: Some("- schema — \"Define schema\" [locked: settled, do not rewrite]".into()),
+            shell: "bash".to_string(),
         };
 
         let rendered = template.render(&Templates::new()).unwrap();
@@ -324,6 +328,7 @@ mod tests {
                 restricted: false,
                 plan_mode: false,
                 plan: None,
+                shell: "bash".to_string(),
             }
             .render(&Templates::new())
             .unwrap()
@@ -355,6 +360,7 @@ mod tests {
                 restricted: false,
                 plan_mode,
                 plan: None,
+                shell: "bash".to_string(),
             }
             .render(&Templates::new())
             .unwrap()
@@ -383,6 +389,7 @@ mod tests {
                 restricted,
                 plan_mode: true,
                 plan: None,
+                shell: "bash".to_string(),
             }
             .render(&Templates::new())
             .unwrap()
@@ -418,6 +425,7 @@ mod tests {
                 restricted: false,
                 plan_mode: false,
                 plan: None,
+                shell: "bash".to_string(),
             }
             .render(&Templates::new())
             .expect("system prompt should render")
@@ -786,6 +794,7 @@ mod tests {
                 restricted: false,
                 plan_mode: false,
                 plan: None,
+                shell: "bash".to_string(),
             }
             .render(&templates)
             .unwrap()

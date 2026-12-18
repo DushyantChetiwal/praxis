@@ -21474,10 +21474,12 @@ mod tests {
 
     fn question_test_answer(value: &str) -> acp_v2::CreateElicitationResponse {
         acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
-            acp_v2::ElicitationAcceptAction::new().content(std::collections::BTreeMap::from([(
-                "answer".into(),
-                acp_v2::ElicitationContentValue::from(value),
-            )])),
+            acp_v2::ElicitationAcceptAction::new().content(
+                agent_client_protocol::schema::IndexMap::from([(
+                    "answer".into(),
+                    acp_v2::ElicitationContentValue::from(value),
+                )]),
+            )),
         ))
     }
 
