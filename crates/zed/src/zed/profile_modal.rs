@@ -6,9 +6,9 @@ use gpui::{
     StatefulInteractiveElement as _, Styled, WeakEntity, px,
 };
 use ui::{
-    ActiveTheme, App, Button, ButtonCommon as _, ButtonStyle, Color, Context, FluentBuilder,
-    InteractiveElement, IntoElement, Label, LabelCommon, LabelSize, ParentElement, Render,
-    SharedString, StyledExt, Window, div, h_flex, v_flex,
+    ActiveTheme, App, Button, ButtonCommon as _, ButtonStyle, Clickable as _, Color, Context,
+    FluentBuilder, InteractiveElement, IntoElement, Label, LabelCommon, LabelSize, ParentElement,
+    Render, SharedString, StyledExt, Window, div, h_flex, v_flex,
 };
 use workspace::{ModalView, Workspace};
 
