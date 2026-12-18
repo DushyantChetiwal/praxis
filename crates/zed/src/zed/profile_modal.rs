@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use editor::Editor;
 use gpui::{
-    AppContext as _, DismissEvent, Entity, EventEmitter, Focusable, ReadGlobal, StatefulInteractiveElement as _,
-    Styled, WeakEntity, px,
+    AppContext as _, DismissEvent, Entity, EventEmitter, Focusable, ReadGlobal,
+    StatefulInteractiveElement as _, Styled, WeakEntity, px,
 };
 use ui::{
     ActiveTheme, App, Button, ButtonCommon as _, ButtonStyle, Color, Context, FluentBuilder,
