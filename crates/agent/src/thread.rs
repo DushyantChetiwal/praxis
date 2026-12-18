@@ -10941,7 +10941,6 @@ mod tests {
         let mut small = LanguageModelToolResult {
             content: vec![LanguageModelToolResultContent::Text("short".into())],
             ..result
-            loaded_tools: Vec::new(),
         };
         cap_tool_result(&mut small);
         assert_eq!(small.text_contents(), "short");

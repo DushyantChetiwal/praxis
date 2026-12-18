@@ -21479,7 +21479,7 @@ mod tests {
                     "answer".into(),
                     acp_v2::ElicitationContentValue::from(value),
                 )]),
-            )),
+            ),
         ))
     }
 
