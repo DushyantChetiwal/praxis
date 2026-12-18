@@ -2,18 +2,17 @@ use std::path::PathBuf;
 
 use editor::Editor;
 use gpui::{
-    AppContext as _, DismissEvent, Entity, EventEmitter, Focusable, ReadGlobal,
-    StatefulInteractiveElement as _, Styled, WeakEntity, px,
+    AppContext as _, DismissEvent, Entity, EventEmitter, Focusable,
+    StatefulInteractiveElement as _, Styled, px,
 };
 use ui::{
     ActiveTheme, App, Button, ButtonCommon as _, ButtonStyle, Clickable as _, Color, Context,
     FluentBuilder, InteractiveElement, IntoElement, Label, LabelCommon, LabelSize, ParentElement,
     Render, SharedString, StyledExt, Window, div, h_flex, v_flex,
 };
-use workspace::{ModalView, Workspace};
+use workspace::ModalView;
 
 pub struct ProfileModal {
-    workspace: WeakEntity<Workspace>,
     editor: Entity<Editor>,
     last_error: Option<SharedString>,
     registry: paths::ProfilesRegistry,
@@ -31,7 +30,7 @@ impl Focusable for ProfileModal {
 
 impl ProfileModal {
     pub fn new(
-        workspace: WeakEntity<Workspace>,
+        current_folder: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -40,18 +39,7 @@ impl ProfileModal {
             editor.set_placeholder_text("work", window, cx);
             editor
         });
-        let current_folder = workspace.upgrade().and_then(|workspace| {
-            workspace.read_with(cx, |workspace, cx| {
-                workspace.visible_worktrees(cx).find_map(|worktree| {
-                    let worktree = worktree.read(cx);
-                    worktree
-                        .as_local()
-                        .map(|local| local.abs_path().to_path_buf())
-                })
-            })
-        });
         Self {
-            workspace,
             editor,
             last_error: None,
             registry: paths::ProfilesRegistry::load(),
