@@ -2,13 +2,13 @@ use std::path::PathBuf;
 
 use editor::Editor;
 use gpui::{
-    AppContext as _, DismissEvent, Entity, EventEmitter, Focusable, ReadGlobal, Styled, WeakEntity,
-    px,
+    AppContext as _, DismissEvent, Entity, EventEmitter, Focusable, ReadGlobal,
+    StatefulInteractiveElement as _, Styled, WeakEntity, px,
 };
 use ui::{
-    ActiveTheme, App, Button, ButtonStyle, Color, Context, FluentBuilder, InteractiveElement,
-    IntoElement, Label, LabelCommon, LabelSize, ParentElement, Render, SharedString, StyledExt,
-    Window, div, h_flex, v_flex,
+    ActiveTheme, App, Button, ButtonCommon as _, ButtonStyle, Color, Context, FluentBuilder,
+    InteractiveElement, IntoElement, Label, LabelCommon, LabelSize, ParentElement, Render,
+    SharedString, StyledExt, Window, div, h_flex, v_flex,
 };
 use workspace::{ModalView, Workspace};
 
@@ -41,16 +41,14 @@ impl ProfileModal {
             editor
         });
         let current_folder = workspace.upgrade().and_then(|workspace| {
-            workspace
-                .read_with(cx, |workspace, cx| {
-                    workspace.visible_worktrees(cx).find_map(|worktree| {
-                        let worktree = worktree.read(cx);
-                        worktree
-                            .as_local()
-                            .map(|local| local.abs_path().to_path_buf())
-                    })
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.visible_worktrees(cx).find_map(|worktree| {
+                    let worktree = worktree.read(cx);
+                    worktree
+                        .as_local()
+                        .map(|local| local.abs_path().to_path_buf())
                 })
-                .ok()
+            })
         });
         Self {
             workspace,

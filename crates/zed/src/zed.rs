@@ -1057,7 +1057,7 @@ fn register_actions(
             });
         })
         .register_action(|workspace, _: &OpenProfilePrompt, window, cx| {
-            let workspace_handle = workspace.downgrade();
+            let workspace_handle = cx.entity().downgrade();
             workspace.toggle_modal(window, cx, |window, cx| {
                 profile_modal::ProfileModal::new(workspace_handle.clone(), window, cx)
             });
