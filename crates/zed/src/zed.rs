@@ -10770,7 +10770,9 @@ mod tests {
 
         window
             .update(cx, |_, window, cx| {
-                assert!(workspace.update(cx, |workspace, cx| workspace.has_active_modal(window, cx)));
+                assert!(
+                    workspace.update(cx, |workspace, cx| workspace.has_active_modal(window, cx))
+                );
             })
             .unwrap();
     }
