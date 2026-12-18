@@ -1,4 +1,5 @@
 use acp_thread::AcpThread;
+use agent_client_protocol::schema::IndexMap;
 use agent_client_protocol::v2::schema as acp;
 use futures::FutureExt as _;
 use gpui::{App, SharedString, Task, WeakEntity};
@@ -147,7 +148,7 @@ impl AskQuestionTool {
             }
         };
         acp::CreateElicitationResponse::new(acp::ElicitationAction::Accept(
-            acp::ElicitationAcceptAction::new().content(std::collections::BTreeMap::from([(
+            acp::ElicitationAcceptAction::new().content(IndexMap::from([(
                 ANSWER_FIELD.to_string(),
                 value,
             )])),
@@ -252,7 +253,7 @@ impl AskQuestionTool {
                     };
                 };
                 if !input.options.is_empty()
-                    && let Some(freeform) = content.remove(FREEFORM_ANSWER_FIELD)
+                    && let Some(freeform) = content.shift_remove(FREEFORM_ANSWER_FIELD)
                 {
                     match freeform {
                         acp::ElicitationContentValue::String(answer) => {
@@ -269,7 +270,7 @@ impl AskQuestionTool {
                         }
                     }
                 }
-                let Some(answer) = content.remove(ANSWER_FIELD) else {
+                let Some(answer) = content.shift_remove(ANSWER_FIELD) else {
                     return AskQuestionToolOutput::Error {
                         error: "The submitted response did not contain an answer.".into(),
                     };

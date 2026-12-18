@@ -270,6 +270,57 @@ pub enum SandboxNetPolicy {
 /// application-specific paths need stronger protection.
 pub type ProtectedPaths = Vec<HostFilesystemLocation>;
 
+/// Whether `path` (a host path) resides on a Windows drive reached through WSL's
+/// DrvFs, where sandbox-integrity guarantees are weaker than on the distro's
+/// native filesystem. Always `false` off Windows, where no such filesystem
+/// exists. This is a cheap structural check on the path shape.
+pub fn path_is_on_windows_drive(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let path_string = path.to_string_lossy();
+        let normalized = path_string
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&path_string)
+            .replace('\\', "/");
+        let mut chars = normalized.chars();
+        chars
+            .next()
+            .is_some_and(|drive| drive.is_ascii_alphabetic())
+            && chars.next() == Some(':')
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Whether WSL is structurally present (at least one registered distro), via a
+/// cheap registry read with no `wsl.exe` round-trip. Always `false` off
+/// Windows. Suitable only for UI gating (e.g. suppressing DrvFs
+/// sandbox-integrity warnings on machines where no WSL sandbox could ever be
+/// constructed).
+pub fn wsl_distro_registered() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_registry::CURRENT_USER
+            .open("Software\\Microsoft\\Windows\\CurrentVersion\\Lxss")
+            .and_then(|lxss_key| {
+                Ok(lxss_key.keys()?.any(|key| {
+                    lxss_key
+                        .open(&key)
+                        .and_then(|distro| distro.get_string("DistributionName"))
+                        .is_ok()
+                }))
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 impl SandboxPolicy {
     /// Combine two policy layers. Filesystem/network grants are unioned into the
     /// least-restrictive policy that satisfies both layers, while protected paths
@@ -676,6 +727,8 @@ pub enum SandboxError {
     SandboxProbeFailed,
     /// The sandbox bridge executable path could not be resolved.
     BridgeExecutableUnavailable(String),
+    /// Windows sandboxing through WSL is unavailable.
+    WslUnavailable(String),
     /// The requested sandbox policy is not supported on this platform.
     UnsupportedPolicy(String),
     /// The sandbox request is invalid (e.g. a malformed allowed-domain).
@@ -709,6 +762,7 @@ impl fmt::Display for SandboxError {
                 formatter,
                 "failed to resolve sandbox bridge executable: {message}"
             ),
+            SandboxError::WslUnavailable(message) => write!(formatter, "{message}"),
             SandboxError::UnsupportedPolicy(message) => write!(formatter, "{message}"),
             SandboxError::InvalidRequest(message) => write!(formatter, "{message}"),
             SandboxError::Io(message) => write!(formatter, "{message}"),

@@ -515,7 +515,7 @@ async fn run_terminal_tool(
         _ = reservation_cancelled.fuse() => return Err("Terminal launch cancelled".into()),
         result = prepare_terminal_tool(project, environment, &input, &event_stream, reservation.as_ref(), cx).fuse() => result?,
     };
-    let (terminal, sandbox_note) = match prepared {
+    let (terminal, sandbox_note, output_byte_limit) = match prepared {
         std::ops::ControlFlow::Continue(terminal) => terminal,
         std::ops::ControlFlow::Break(output) => return Ok(output),
     };
@@ -525,6 +525,7 @@ async fn run_terminal_tool(
         reservation,
         input,
         sandbox_note,
+        output_byte_limit,
         event_stream,
         yield_ms,
         cx,
@@ -552,7 +553,7 @@ async fn prepare_terminal_tool(
     event_stream: &ToolCallEventStream,
     reservation: Option<&TerminalTaskReservation>,
     cx: &mut AsyncApp,
-) -> Result<std::ops::ControlFlow<String, (TerminalCleanup, Option<String>)>, String> {
+) -> Result<std::ops::ControlFlow<String, (TerminalCleanup, Option<String>, Option<u64>)>, String> {
     let selection = input.selection;
     let sandbox_input = input.sandbox.clone().unwrap_or_default();
 
@@ -1078,7 +1079,11 @@ async fn prepare_terminal_tool(
         }
     });
 
-    Ok(std::ops::ControlFlow::Continue((terminal, sandbox_note)))
+    Ok(std::ops::ControlFlow::Continue((
+        terminal,
+        sandbox_note,
+        output_byte_limit,
+    )))
 }
 
 async fn finish_terminal_tool(
@@ -1087,6 +1092,7 @@ async fn finish_terminal_tool(
     reservation: Option<TerminalTaskReservation>,
     input: TerminalToolRequest,
     sandbox_note: Option<String>,
+    output_byte_limit: Option<u64>,
     event_stream: ToolCallEventStream,
     yield_ms: u64,
     cx: &mut AsyncApp,

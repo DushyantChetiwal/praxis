@@ -5252,20 +5252,20 @@ mod tests {
                     px(10.),
                     bounds(point(px(0.), px(0.)), size(px(400.), px(height))),
                 ));
-                terminal.sync(window, cx);
+                terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
                 let content = terminal.get_content();
                 assert!(content.contains("line 0"), "{content}");
                 assert!(content.contains("line 199"), "{content}");
             }
             terminal.write_output(b"after resize\r\n", cx);
-            terminal.sync(window, cx);
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
             assert!(terminal.get_content().contains("after resize"));
 
             terminal.write_output(b"\x1b[?1049halternate screen", cx);
-            terminal.sync(window, cx);
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
             assert_eq!(terminal.get_content().trim(), "alternate screen");
             terminal.write_output(b"\x1b[?1049l", cx);
-            terminal.sync(window, cx);
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
             let content = terminal.get_content();
             assert!(content.contains("line 199"), "{content}");
             assert!(!content.contains("alternate screen"), "{content}");
@@ -5276,7 +5276,7 @@ mod tests {
     async fn test_link_search_compiles_on_first_use(cx: &mut TestAppContext) {
         let (terminal, cx) = init_terminal_test_with_window(cx, b"see https://zed.dev/ now\r\n");
         terminal.update_in(cx, |terminal, window, cx| {
-            terminal.sync(window, cx);
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
             assert!(
                 terminal.hyperlink_regex_searches.is_none(),
                 "a terminal nobody searches must not compile the link patterns"
@@ -5305,7 +5305,7 @@ mod tests {
                 px(10.),
                 bounds(point(px(0.), px(0.)), size(px(400.), px(160.))),
             ));
-            terminal.sync(window, cx);
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
             assert!(!terminal.last_content.cells.is_empty());
             terminal.release_rendered_cells();
             assert!(terminal.last_content.cells.is_empty());
@@ -5314,7 +5314,7 @@ mod tests {
         assert_eq!(cx.opened_url().as_deref(), Some("https://zed.dev/"));
 
         terminal.update_in(cx, |terminal, window, cx| {
-            terminal.sync(window, cx);
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
             assert!(
                 !terminal.last_content.cells.is_empty(),
                 "the next paint lays the cells out again"
