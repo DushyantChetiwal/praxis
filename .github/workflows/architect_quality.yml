@@ -303,6 +303,9 @@ jobs:
       - name: Test Praxis Remote and the agent and canvas integrations
         run: python script/praxis-integration-tests.py
 
+      - name: Test the zed binary
+        run: cargo test --locked -p zed --bin zed test_open_profile_prompt_does_not_reenter_workspace
+
   updater-tests:
     name: Auto-update integrity tests
     env:
