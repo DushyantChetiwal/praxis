@@ -513,6 +513,7 @@ fn insert_write_path_subtree(paths: &mut Vec<settings::GrantedWritePathContent>,
     paths.push(settings::GrantedWritePathContent {
         requested: path,
         resolved: None,
+        on_windows_fs: false,
     });
 }
 
