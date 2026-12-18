@@ -1057,9 +1057,14 @@ fn register_actions(
             });
         })
         .register_action(|workspace, _: &OpenProfilePrompt, window, cx| {
-            let workspace_handle = cx.entity().downgrade();
+            let current_folder = workspace.visible_worktrees(cx).find_map(|worktree| {
+                let worktree = worktree.read(cx);
+                worktree
+                    .as_local()
+                    .map(|local| local.abs_path().to_path_buf())
+            });
             workspace.toggle_modal(window, cx, |window, cx| {
-                profile_modal::ProfileModal::new(workspace_handle.clone(), window, cx)
+                profile_modal::ProfileModal::new(current_folder, window, cx)
             });
         })
         .register_action(|workspace, action: &OpenBrowser, _window, cx| {
@@ -10742,6 +10747,32 @@ mod tests {
             }
             cx.run_until_parked();
         }
+    }
+
+    #[gpui::test]
+    async fn test_open_profile_prompt_does_not_reenter_workspace(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .create_dir(Path::new(path!("/root")))
+            .await
+            .unwrap();
+
+        let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+
+        // The action handler updates the workspace, so building the modal must
+        // not read the workspace entity again while it is already being updated.
+        cx.dispatch_action(window.into(), OpenProfilePrompt);
+
+        window
+            .update(cx, |_, window, cx| {
+                assert!(workspace.read(cx).has_active_modal(window, cx));
+            })
+            .unwrap();
     }
 
     fn has_view_item(cx: &mut App, item_name: &str) -> bool {
