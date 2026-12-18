@@ -965,7 +965,7 @@ async fn prepare_terminal_tool(
             }) else {
                 return Err(format!("{error:#}"));
             };
-            let sandbox_error = acp_thread::LinuxWslSandboxError::Other(message);
+            let sandbox_error = acp_thread::SandboxCreationError::Other(message);
             log::warn!("Failed to create a WSL sandbox for an agent terminal command: {error:?}");
 
             let decision = cx
@@ -986,9 +986,9 @@ async fn prepare_terminal_tool(
                     retries += 1;
                 }
                 Ok(SandboxFallbackDecision::RunUnsandboxed) => {
-                    sandbox_not_applied = Some(acp_thread::SandboxNotAppliedReason::ErrorLinuxWsl(
-                        sandbox_error,
-                    ));
+                    sandbox_not_applied = Some(
+                        acp_thread::SandboxNotAppliedReason::CreationFailed(sandbox_error),
+                    );
                     effective_wrap = None;
                 }
                 Ok(SandboxFallbackDecision::Deny) | Err(_) => {
