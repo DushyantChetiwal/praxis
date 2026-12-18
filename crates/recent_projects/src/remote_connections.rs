@@ -1401,8 +1401,8 @@ mod tests {
             extension_host_proxy: proxy.clone(),
             startup_time: std::time::Instant::now(),
         };
-        let _headless = server_cx
-            .new(|cx| HeadlessProject::new(headless_state(server_session, cx), false, cx));
+        let _headless =
+            server_cx.new(|cx| HeadlessProject::new(headless_state(server_session, cx), false, cx));
         drop(connect_guard);
 
         let mut async_cx = cx.to_async();
@@ -1438,8 +1438,8 @@ mod tests {
 
         let (server_session, connect_guard) =
             RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
-        let _headless = server_cx
-            .new(|cx| HeadlessProject::new(headless_state(server_session, cx), false, cx));
+        let _headless =
+            server_cx.new(|cx| HeadlessProject::new(headless_state(server_session, cx), false, cx));
         drop(connect_guard);
 
         // Praxis Remote reconnects from the active pane, away from the
