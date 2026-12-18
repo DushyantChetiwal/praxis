@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn test_system_prompt_template() {
         let project = prompt_store::ProjectContext::default();
-        let mut template = SystemPromptTemplate {
+        let template = SystemPromptTemplate {
             project: &project,
             available_tools: vec!["echo".into()],
             model_name: Some("test-model".to_string()),

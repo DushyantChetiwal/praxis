@@ -5061,7 +5061,13 @@ pub(crate) mod tests {
             ("write", false, "ask", true),
         ] {
             cx.update(|_window, cx| {
-                native_thread.pick_profile(AgentProfileId(profile.into()), thread_only, cx);
+                native_thread.update(cx, |thread, cx| {
+                    if thread_only {
+                        thread.mark_thread_only(cx);
+                    }
+                    thread.set_profile(agent_settings::AgentProfileId(profile.into()), cx);
+                    thread.save_default_profile(cx);
+                });
             });
             cx.run_until_parked();
 
@@ -5293,7 +5299,7 @@ pub(crate) mod tests {
         });
         let settings_fs = write_agent_settings(&native_thread, saved_settings.clone(), cx).await;
         native_thread.update(cx, |thread, cx| {
-            thread.set_profile(AgentProfileId("ask".into()), cx);
+            thread.set_profile(agent_settings::AgentProfileId("ask".into()), cx);
             thread.set_model(fake_provider.model("other"), cx);
             thread.set_thinking_effort(Some("high".to_string()), cx);
         });
@@ -24375,8 +24381,8 @@ pub(crate) mod tests {
             thread.update_session_info(acp_v2::SessionInfoUpdate::new().title("Inspect tests"), cx);
             thread.update_token_usage(
                 Some(acp_thread::TokenUsage {
-                    max_tokens: 10_000,
-                    used_tokens: 450,
+                    max_tokens: Some(10_000),
+                    used_tokens: Some(450),
                     input_tokens: 300,
                     output_tokens: 150,
                     max_output_tokens: None,
@@ -24387,8 +24393,8 @@ pub(crate) mod tests {
         child_tokens.update(cx, |thread, cx| {
             thread.update_token_usage(
                 Some(acp_thread::TokenUsage {
-                    max_tokens: 10_000,
-                    used_tokens: 0,
+                    max_tokens: Some(10_000),
+                    used_tokens: Some(0),
                     input_tokens: 200,
                     output_tokens: 100,
                     max_output_tokens: None,
