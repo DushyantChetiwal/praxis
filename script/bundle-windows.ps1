@@ -479,9 +479,9 @@ function InvokeBundlePipeline {
     if ($buildDesktop) {
         if ($explorerCommandClsid) {
             cargo --config .cargo/bundle-config.toml build --profile $CargoProfile --features $channel --no-default-features --package explorer_command --target $target
+            MakeAppx
             Copy-Item -Path ".\$CargoOutDir\explorer_command.dll" -Destination "$innoDir\appx\explorer_command.dll" -Force
         }
-        MakeAppx
         SignZedAndItsFriends
     }
     ZipZedAndItsFriendsDebug

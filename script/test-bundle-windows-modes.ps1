@@ -68,6 +68,7 @@ try {
             AssertEqual $mode.Remote $case.Remote 'Remote mode selection'
             $buildDesktop = $mode.Desktop
             $buildRemoteServer = $mode.Remote
+            $explorerCommandClsid = $null
             $script:buildSuccess = $false
             $steps = [System.Collections.Generic.List[string]]::new()
             $pipelineSteps = @(
@@ -84,7 +85,7 @@ try {
             $expected = @('CheckEnvironmentVariables', 'PrepareForBundle')
             if ($case.Desktop) { $expected += @('GenerateLicenses', 'BuildZedAndItsFriends') }
             if ($case.Remote) { $expected += 'BuildRemoteServer' }
-            if ($case.Desktop) { $expected += @('MakeAppx', 'SignZedAndItsFriends') }
+            if ($case.Desktop) { $expected += 'SignZedAndItsFriends' }
             $expected += 'ZipZedAndItsFriendsDebug'
             if ($case.Desktop) {
                 $expected += @('DownloadAMDGpuServices', 'DownloadConpty', 'CollectFiles', 'StageLinuxRemoteServer', 'BuildInstaller')
@@ -99,6 +100,38 @@ try {
         foreach ($functionName in $bundleFunctionBodies.Keys) {
             $actualBody = (Get-Item "Function:$functionName").ScriptBlock.ToString()
             AssertEqual $actualBody $bundleFunctionBodies[$functionName] "Pipeline mocks must not replace $functionName outside their test scope"
+        }
+
+        if ($case.Desktop) {
+            $testPhase = 'Desktop with explorer command builds and packages the appx'
+            & {
+                $buildDesktop = $true
+                $buildRemoteServer = $false
+                $explorerCommandClsid = 'test-clsid'
+                $target = 'x86_64-pc-windows-msvc'
+                $CargoProfile = 'release'
+                $CargoOutDir = "./target/$target/$CargoProfile"
+                $innoDir = 'fixture-installer'
+                $steps = [System.Collections.Generic.List[string]]::new()
+                $pipelineSteps = @(
+                    'CheckEnvironmentVariables', 'PrepareForBundle', 'GenerateLicenses',
+                    'BuildZedAndItsFriends', 'BuildRemoteServer', 'MakeAppx', 'SignZedAndItsFriends',
+                    'ZipZedAndItsFriendsDebug', 'DownloadAMDGpuServices', 'DownloadConpty',
+                    'CollectFiles', 'StageLinuxRemoteServer', 'BuildInstaller', 'UploadToSentry'
+                )
+                foreach ($step in $pipelineSteps) {
+                    Set-Item "Function:local:$step" ([scriptblock]::Create("`$steps.Add('$step')"))
+                }
+                function cargo { }
+                function Copy-Item { }
+                InvokeBundlePipeline
+                AssertEqual $steps @(
+                    'CheckEnvironmentVariables', 'PrepareForBundle', 'GenerateLicenses',
+                    'BuildZedAndItsFriends', 'MakeAppx', 'SignZedAndItsFriends',
+                    'ZipZedAndItsFriendsDebug', 'DownloadAMDGpuServices', 'DownloadConpty',
+                    'CollectFiles', 'StageLinuxRemoteServer', 'BuildInstaller', 'UploadToSentry'
+                ) 'Desktop with explorer command packages the appx before signing'
+            }
         }
 
         $testPhase = "Symbols and Sentry: desktop=$($case.Desktop), remote=$($case.Remote)"
