@@ -866,7 +866,7 @@ impl TitleBar {
                                         .w_full()
                                         .gap_1()
                                         .justify_between()
-                                        .child(Label::new(profile))
+                                        .child(Label::new(profile.clone()))
                                         .when(is_current, |this| {
                                             this.child(
                                                 Icon::new(IconName::Check).color(Color::Accent),
@@ -901,7 +901,7 @@ impl TitleBar {
                                             .w_full()
                                             .gap_1()
                                             .justify_between()
-                                            .child(Label::new(profile))
+                                            .child(Label::new(profile.clone()))
                                             .when(is_assigned, |this| {
                                                 this.child(
                                                     Icon::new(IconName::Check).color(Color::Accent),
