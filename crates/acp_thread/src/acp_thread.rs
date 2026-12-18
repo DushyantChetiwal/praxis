@@ -1398,7 +1398,9 @@ impl AgentThreadEntry {
                 .filter_map(|content| Some(content.image()?.0))
                 .collect(),
             Self::ContextCompaction(compaction) => compaction.summary.images().collect(),
-            Self::Elicitation(_) => Vec::new(),
+            Self::Elicitation(_) | Self::LoopGuardNotice(_) | Self::BackgroundWakeNotice(_) => {
+                Vec::new()
+            }
         }
     }
 

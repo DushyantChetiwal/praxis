@@ -373,9 +373,7 @@ mod test {
         let app_dir = app_dir.path();
         write_update_installation(app_dir, true);
 
-        for job in installation_jobs().iter() {
-            job.apply(app_dir).unwrap();
-        }
+        replace_files(app_dir, || {}).unwrap();
 
         assert_eq!(read(app_dir, LINUX_REMOTE_SERVER), "new");
         assert_eq!(read(app_dir, update_paths().application_executable), "new");
@@ -390,10 +388,13 @@ mod test {
         write_update_installation(app_dir, true);
 
         let jobs = installation_jobs();
+        let mut applied = Vec::new();
         for job in &jobs {
-            job.apply(app_dir).unwrap();
+            if job.apply(app_dir).unwrap() {
+                applied.push(job);
+            }
         }
-        for job in jobs.iter().rev() {
+        for job in applied.into_iter().rev() {
             job.rollback(app_dir).unwrap();
         }
 

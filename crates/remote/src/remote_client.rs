@@ -2318,12 +2318,19 @@ impl ChannelClient {
         envelope.id = self.next_message_id.fetch_add(1, SeqCst);
         let message_id = MessageId(envelope.id);
         let (tx, rx) = mpsc::unbounded();
-        let stream_response_channels = self.stream_response_channels.clone();
         if let Err(error) =
-            self.register_response_channel(&stream_response_channels, message_id, tx)
+            self.register_response_channel(&self.stream_response_channels, message_id, tx)
         {
             return Either::Left(future::ready(Err(error)));
         }
+        let cleanup_stream_response_channel = util::defer({
+            let stream_response_channels = Arc::downgrade(&self.stream_response_channels);
+            move || {
+                if let Some(stream_response_channels) = stream_response_channels.upgrade() {
+                    stream_response_channels.lock().remove(&message_id);
+                }
+            }
+        });
 
         let result = self.send_buffered(envelope);
         Either::Right(async move {
@@ -2331,13 +2338,6 @@ impl ChannelClient {
                 log::error!("failed to send message: {error}");
                 anyhow::bail!("failed to send message: {error}");
             }
-
-            let cleanup_stream_response_channel = util::defer({
-                let stream_response_channels = stream_response_channels.clone();
-                move || {
-                    stream_response_channels.lock().remove(&message_id);
-                }
-            });
 
             Ok(rx
                 .filter_map(move |(response, _barrier)| {
