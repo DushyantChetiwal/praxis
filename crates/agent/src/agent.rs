@@ -5022,23 +5022,6 @@ mod internal_tests {
     }
 
     #[gpui::test]
-    fn test_available_native_agent_hides_hidden_providers(cx: &mut TestAppContext) {
-        init_test(cx);
-        cx.update(|cx| {
-            LanguageModelRegistry::test(cx);
-            let registry = LanguageModelRegistry::global(cx);
-            registry.update(cx, |registry, cx| {
-                registry.set_builtin_provider_hiding_fn(Box::new(|id| {
-                    (id == "fake").then_some("fake-extension")
-                }));
-                registry.extension_installed("fake-extension".into(), cx);
-            });
-
-            assert!(available_native_agent(cx).models.is_empty());
-        });
-    }
-
-    #[gpui::test]
     async fn test_explicit_subagent_model_preserves_configured_settings(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());

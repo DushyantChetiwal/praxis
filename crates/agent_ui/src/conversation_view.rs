@@ -4367,6 +4367,7 @@ impl SubagentTelemetrySummary {
             if let Some(usage) = subagent.token_usage() {
                 let tokens = usage
                     .used_tokens
+                    .unwrap_or(0)
                     .max(usage.input_tokens.saturating_add(usage.output_tokens));
                 total_tokens = total_tokens.saturating_add(tokens);
             }

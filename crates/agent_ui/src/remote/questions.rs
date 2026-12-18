@@ -1,5 +1,6 @@
 use acp_thread::{AcpThread, AgentThreadEntry, Elicitation, ElicitationEntryId, ElicitationStatus};
 use agent::{AskQuestionOption, AskQuestionTool, AskQuestionToolInput};
+use agent_client_protocol::schema::IndexMap;
 use agent_client_protocol::v2::schema as acp;
 use anyhow::{Context as _, Result, anyhow, bail};
 use gpui::{App, Entity};
@@ -152,7 +153,7 @@ pub(super) fn answer(thread: &Entity<AcpThread>, args: &Value, cx: &mut App) -> 
             {
                 bail!("The response contains unsupported answer fields");
             }
-            let content: std::collections::BTreeMap<String, acp::ElicitationContentValue> =
+            let content: IndexMap<String, acp::ElicitationContentValue> =
                 serde_json::from_value(content.clone()).context("Invalid question answer")?;
             acp::CreateElicitationResponse::new(acp::ElicitationAction::Accept(
                 acp::ElicitationAcceptAction::new().content(content),

@@ -77,7 +77,7 @@ impl NodeInspector {
 
 pub(super) fn available_step_models(cx: &App) -> Vec<(StepModel, SharedString)> {
     let mut models: Vec<(StepModel, SharedString)> = Vec::new();
-    for provider in LanguageModelRegistry::read_global(cx).visible_providers() {
+    for provider in LanguageModelRegistry::read_global(cx).providers() {
         if !provider.is_authenticated(cx) {
             continue;
         }

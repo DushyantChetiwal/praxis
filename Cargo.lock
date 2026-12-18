@@ -512,6 +512,7 @@ dependencies = [
  "git_ui_core",
  "gpui",
  "gpui_http_client",
+ "gpui_tokio",
  "heapless 0.9.2",
  "html_to_markdown",
  "idna",

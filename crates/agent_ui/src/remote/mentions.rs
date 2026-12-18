@@ -67,12 +67,12 @@ pub(super) fn search(
             include_root_name,
             cx.foreground_executor().spawn(async move {
                 fuzzy::match_path_sets(
-                    candidate_sets.as_slice(),
+                    candidate_sets,
                     query_clone.as_str(),
                     &None,
                     false,
                     limit.saturating_mul(2),
-                    &flag,
+                    flag,
                     executor,
                 )
                 .await

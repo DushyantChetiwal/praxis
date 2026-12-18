@@ -1390,20 +1390,19 @@ mod tests {
 
         server_cx.update(HeadlessProject::init);
         let http_client = Arc::new(BlockedHttpClient);
-        let node_runtime = NodeRuntime::unavailable();
         let languages = Arc::new(language::LanguageRegistry::new(server_cx.executor()));
         let proxy = Arc::new(ExtensionHostProxy::new());
-        let headless_state = |session| HeadlessAppState {
-            session,
+        let headless_state = |session, cx: &mut App| HeadlessAppState {
+            session: session.clone(),
             fs: remote_fs.clone(),
             http_client: http_client.clone(),
-            node_runtime: node_runtime.clone(),
+            managed_resources: HeadlessProject::create_managed_resources(session, cx),
             languages: languages.clone(),
             extension_host_proxy: proxy.clone(),
             startup_time: std::time::Instant::now(),
         };
-        let _headless =
-            server_cx.new(|cx| HeadlessProject::new(headless_state(server_session), false, cx));
+        let _headless = server_cx
+            .new(|cx| HeadlessProject::new(headless_state(server_session, cx), false, cx));
         drop(connect_guard);
 
         let mut async_cx = cx.to_async();
@@ -1439,8 +1438,8 @@ mod tests {
 
         let (server_session, connect_guard) =
             RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
-        let _headless =
-            server_cx.new(|cx| HeadlessProject::new(headless_state(server_session), false, cx));
+        let _headless = server_cx
+            .new(|cx| HeadlessProject::new(headless_state(server_session, cx), false, cx));
         drop(connect_guard);
 
         // Praxis Remote reconnects from the active pane, away from the

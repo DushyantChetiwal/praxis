@@ -13979,7 +13979,7 @@ impl ThreadView {
             .when_some(description.filter(|_| is_expanded), |this, description| {
                 this.child(
                     div()
-                        .debug_selector(|| format!("subagent-description-{entry_ix}"))
+                        .debug_selector(|| format!("subagent-description-{card_id}"))
                         .px_2()
                         .py_1()
                         .text_ui_sm(cx)
