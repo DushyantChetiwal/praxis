@@ -110,6 +110,9 @@ function InitializeBundleEnvironment {
     $env:RELEASE_CHANNEL = $env:ZED_RELEASE_CHANNEL
 }
 
+InitializeBundleEnvironment
+$channel = $env:ZED_RELEASE_CHANNEL
+
 $appExeName = "Zed"
 $appSetupName = "Zed-$Architecture"
 $appPublisher = "Zed Industries"
@@ -497,8 +500,6 @@ function InvokeBundlePipeline {
     }
 }
 
-InitializeBundleEnvironment
-$channel = $env:ZED_RELEASE_CHANNEL
 $innoDir = "$env:ZED_WORKSPACE\inno\$Architecture"
 $debugName = if ($buildDesktop) { "zed" } else { "zed-remote-server" }
 $debugArchive = "$CargoOutDir\$debugName-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip"
