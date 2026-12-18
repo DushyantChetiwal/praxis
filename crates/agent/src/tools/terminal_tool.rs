@@ -151,16 +151,9 @@ pub struct SandboxedTerminalToolInput {
     /// rejected. Requesting network access triggers a user approval prompt, so
     /// only list hosts you expect the command to need.
     #[cfg_attr(
-        any(target_os = "macos", target_os = "linux"),
+        any(target_os = "macos", target_os = "linux", target_os = "windows"),
         doc = "\nHost-specific access is enforced by an HTTP/HTTPS proxy, so use \
         `https://` URLs rather than `git@`/`ssh://`."
-    )]
-    #[cfg_attr(
-        target_os = "windows",
-        doc = "\nNOTE: on Windows the sandbox cannot currently restrict network \
-        access to specific hosts. Do not set `allow_hosts` on Windows; request \
-        `allow_all_hosts: true` if the command needs network access, or omit \
-        network permissions entirely."
     )]
     #[serde(default)]
     pub allow_hosts: Vec<String>,
@@ -196,9 +189,8 @@ pub struct SandboxedTerminalToolInput {
     #[cfg_attr(
         target_os = "windows",
         doc = "\nEvery path here must be an existing directory, given as a Windows drive \
-        path (`C:\\...`) or a WSL absolute path (`/...`); a path that does not exist \
-        cannot be granted. To write somewhere new, request write access to the nearest \
-        existing parent directory."
+        path (`C:\\...`); a path that does not exist cannot be granted. To write somewhere \
+        new, request write access to the nearest existing parent directory."
     )]
     #[serde(default)]
     pub fs_write_paths: Vec<String>,
@@ -220,15 +212,6 @@ pub struct SandboxedTerminalToolInput {
     /// needs behavior the sandbox can't grant on a per-permission basis,
     /// including commands that must write Git metadata.
     /// Requesting it triggers a user approval prompt.
-    #[cfg_attr(
-        target_os = "windows",
-        doc = "\nOn Windows, running unsandboxed also switches the shell. Sandboxed \
-        commands run under WSL's Linux bash; an unsandboxed command instead runs in the \
-        host's default shell — Git Bash (or scoop's bash) when one is installed, otherwise \
-        PowerShell/cmd. Path conventions change accordingly (e.g. `C:\\...` or `/c/...` \
-        rather than WSL's `/mnt/c/...`), so a command written for the sandboxed shell may \
-        behave differently here."
-    )]
     #[serde(default)]
     pub unsandboxed: Option<bool>,
     /// A short justification for why this command needs the sandbox
@@ -459,37 +442,6 @@ fn terminal_initial_title(input: Result<String, serde_json::Value>) -> SharedStr
     }
 }
 
-/// Windows only: resolve the `(release channel, version)` of the Linux `zed` to
-/// provision inside WSL as the sandbox helper. Dev (source) builds have no
-/// matching release, so they pull the latest nightly. Nightly builds also track
-/// `latest`: nightly assets are keyed by their full build metadata
-/// (`X.Y.Z+nightly.<n>.<sha>`), which `AppVersion` strips, so a bare `X.Y.Z`
-/// never resolves on the nightly host. Preview and stable pin their exact
-/// running version (stripped of pre-release/build metadata, which the release
-/// API doesn't key on).
-#[cfg(target_os = "windows")]
-fn wsl_zed_release(cx: &App) -> Option<(String, String)> {
-    use release_channel::{AppVersion, ReleaseChannel};
-    match *release_channel::RELEASE_CHANNEL {
-        ReleaseChannel::Dev | ReleaseChannel::Nightly => {
-            Some(("nightly".to_string(), "latest".to_string()))
-        }
-        channel => {
-            let version = AppVersion::global(cx);
-            Some((
-                channel.dev_name().to_string(),
-                format!("{}.{}.{}", version.major, version.minor, version.patch),
-            ))
-        }
-    }
-}
-
-/// Non-Windows platforms don't route through WSL, so there's no helper to fetch.
-#[cfg(not(target_os = "windows"))]
-fn wsl_zed_release(_cx: &App) -> Option<(String, String)> {
-    None
-}
-
 // Reserve synchronously when the tool is invoked, not on its first async poll:
 // Stop must also invalidate launches still waiting for their input or executor.
 fn reserve_terminal_launch(
@@ -532,7 +484,7 @@ async fn run_terminal_tool(
         _ = reservation_cancelled.fuse() => return Err("Terminal launch cancelled".into()),
         result = prepare_terminal_tool(project, environment, &input, &event_stream, reservation.as_ref(), cx).fuse() => result?,
     };
-    let (terminal, sandbox_note) = match prepared {
+    let (terminal, sandbox_note, output_byte_limit) = match prepared {
         std::ops::ControlFlow::Continue(terminal) => terminal,
         std::ops::ControlFlow::Break(output) => return Ok(output),
     };
@@ -542,6 +494,7 @@ async fn run_terminal_tool(
         reservation,
         input,
         sandbox_note,
+        output_byte_limit,
         event_stream,
         yield_ms,
         cx,
@@ -569,30 +522,21 @@ async fn prepare_terminal_tool(
     event_stream: &ToolCallEventStream,
     reservation: Option<&TerminalTaskReservation>,
     cx: &mut AsyncApp,
-) -> Result<std::ops::ControlFlow<String, (TerminalCleanup, Option<String>)>, String> {
+) -> Result<std::ops::ControlFlow<String, (TerminalCleanup, Option<String>, Option<u64>)>, String> {
     let selection = input.selection;
     let sandbox_input = input.sandbox.clone().unwrap_or_default();
 
-    let (working_dir, authorize, sandboxing, is_local_project, wsl_zed_release) =
-        cx.update(|cx| {
-            let working_dir =
-                working_dir(&input.cd, &project, cx).map_err(|err| err.to_string())?;
-            let context =
-                crate::ToolPermissionContext::new(TerminalTool::NAME, vec![input.command.clone()]);
-            let authorize =
-                event_stream.authorize(SharedString::new(input.command.clone()), context, cx);
-            let sandboxing =
-                input.sandbox.is_some() && sandboxing_enabled_for_project(project.read(cx), cx);
-            let is_local_project = project.read(cx).is_local();
-            let wsl_zed_release = wsl_zed_release(cx);
-            Result::<_, String>::Ok((
-                working_dir,
-                authorize,
-                sandboxing,
-                is_local_project,
-                wsl_zed_release,
-            ))
-        })?;
+    let (working_dir, authorize, sandboxing, is_local_project) = cx.update(|cx| {
+        let working_dir = working_dir(&input.cd, &project, cx).map_err(|err| err.to_string())?;
+        let context =
+            crate::ToolPermissionContext::new(TerminalTool::NAME, vec![input.command.clone()]);
+        let authorize =
+            event_stream.authorize(SharedString::new(input.command.clone()), context, cx);
+        let sandboxing =
+            input.sandbox.is_some() && sandboxing_enabled_for_project(project.read(cx), cx);
+        let is_local_project = project.read(cx).is_local();
+        Result::<_, String>::Ok((working_dir, authorize, sandboxing, is_local_project))
+    })?;
 
     authorize.await.map_err(|e| e.to_string())?;
 
@@ -600,10 +544,12 @@ async fn prepare_terminal_tool(
     let want_unsandboxed = sandboxing && sandbox_input.unsandboxed == Some(true);
     let want_all_hosts = sandboxing && sandbox_input.allow_all_hosts == Some(true);
 
-    let persistent = cx.update(|cx| {
-        agent_settings::AgentSettings::get_global(cx)
-            .sandbox_permissions
-            .clone()
+    let (persistent, output_limit) = cx.update(|cx| {
+        let settings = agent_settings::AgentSettings::get_global(cx);
+        (
+            settings.sandbox_permissions.clone(),
+            settings.terminal_output_limit_bytes,
+        )
     });
 
     // Standing permissions the user already approved — in settings or "for this
@@ -681,10 +627,13 @@ async fn prepare_terminal_tool(
 
     // Host-specific network access is enforced by a loopback proxy that
     // confines the sandbox to its port. A non-local project's terminal can't
-    // reach the proxy, and Windows does not support this path yet. Reject the
-    // narrower request rather than silently widening it to all-host access.
-    let can_restrict_to_hosts =
-        (cfg!(target_os = "macos") || cfg!(target_os = "linux")) && is_local_project;
+    // reach the proxy. Reject the narrower request rather than silently
+    // widening it to all-host access.
+    let can_restrict_to_hosts = cfg!(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "windows"
+    )) && is_local_project;
     if !can_restrict_to_hosts && matches!(network, NetworkRequest::Hosts(_)) {
         return Err(
             "This platform or project cannot restrict sandboxed network access to specific hosts. Use `allow_all_hosts: true` if the command needs network access."
@@ -730,7 +679,6 @@ async fn prepare_terminal_tool(
     // what lets enforcement rebuild the grant via a verifying reopen rather than
     // re-resolving the requested path by string (closing a symlink TOCTOU). A
     // path that can't be resolved is dropped — fail-closed.
-    #[cfg(not(target_os = "windows"))]
     let write_paths: Vec<settings::GrantedWritePath> = write_paths
         .into_iter()
         .filter_map(|requested| match sandbox::resolve_canonical(&requested) {
@@ -744,31 +692,6 @@ async fn prepare_terminal_tool(
             }
         })
         .collect();
-    #[cfg(target_os = "windows")]
-    let write_paths: Vec<settings::GrantedWritePath> = {
-        let Some(release) = wsl_zed_release.clone() else {
-            return Err("Could not select a Linux Zed release for WSL sandboxing".to_string());
-        };
-        let mut resolved_paths = Vec::with_capacity(write_paths.len());
-        for requested in write_paths {
-            match sandbox::resolve_canonical_for_grant(requested.clone(), release.clone()).await {
-                Ok(resolved) => {
-                    resolved_paths.push(settings::GrantedWritePath::resolved_on_fs(
-                        requested,
-                        resolved.canonical,
-                        resolved.on_windows_fs,
-                    ));
-                }
-                Err(error) => {
-                    log::warn!(
-                        "could not resolve sandbox write path {} in WSL: {error:#}",
-                        requested.display()
-                    );
-                }
-            }
-        }
-        resolved_paths
-    };
 
     let request = crate::sandboxing::SandboxRequest {
         network,
@@ -896,19 +819,19 @@ async fn prepare_terminal_tool(
                 protected_paths,
                 network: network_request_to_sandbox_network_access(&effective.network),
                 allow_fs_write: effective.allow_fs_write_all,
-                wsl_zed_release: wsl_zed_release.clone(),
             };
 
             // The viability check runs a brief probe subprocess, so do it off
-            // the main thread. On Linux the sandbox can genuinely be unavailable
-            // (missing `bwrap`, disabled user namespaces, …); rather than
-            // silently failing open, we ask the user how to proceed and let them
-            // retry after fixing their environment. (On other platforms the
-            // probe never fails, so this prompt is Linux-only.)
+            // the main thread. On Linux and Windows the sandbox can genuinely be
+            // unavailable (missing `bwrap`, disabled user namespaces, a Windows
+            // build without Process Security Environment support, …); rather
+            // than silently failing open, we ask the user how to proceed and let
+            // them retry after fixing their environment. (On macOS the probe
+            // never fails, so this prompt isn't offered there.)
             // Each retry re-probes from scratch, so the failure reason shown to
             // the user reflects the *current* environment (e.g. it can change
             // from "no bwrap" to "bwrap is setuid" after they install one).
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             {
                 let mut retries = 0usize;
                 loop {
@@ -946,7 +869,7 @@ async fn prepare_terminal_tool(
                         }
                         Ok(SandboxFallbackDecision::RunUnsandboxed) => {
                             sandbox_not_applied =
-                                Some(acp_thread::SandboxNotAppliedReason::ErrorLinuxWsl(error));
+                                Some(acp_thread::SandboxNotAppliedReason::CreationFailed(error));
                             break None;
                         }
                         Ok(SandboxFallbackDecision::Deny) | Err(_) => {
@@ -959,7 +882,7 @@ async fn prepare_terminal_tool(
                     }
                 }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             {
                 let probe_wrap = wrap.clone();
                 match cx
@@ -969,7 +892,7 @@ async fn prepare_terminal_tool(
                 {
                     Ok(()) => Some(wrap),
                     Err(error) => {
-                        // Off Linux the probe only fails when the policy itself
+                        // On macOS the probe only fails when the policy itself
                         // can't be built (e.g. a required write grant or `.git`
                         // protection no longer exists or fails its verifying
                         // reopen). Running the command anyway would silently
@@ -998,7 +921,7 @@ async fn prepare_terminal_tool(
     } else if selection.is_enabled() {
         None
     } else {
-        Some(COMMAND_OUTPUT_LIMIT)
+        Some(output_limit)
     };
 
     // Create the terminal. On Windows the WSL sandbox can only report whether
@@ -1101,41 +1024,17 @@ async fn prepare_terminal_tool(
     // chose to run through), tell the agent so it can account for the weaker
     // isolation. Computed here — after the Windows fallback above may have set
     // the reason — so every affected command communicates the state.
-    let sandbox_note = sandbox_not_applied.as_ref().map(|reason| {
-        // Only the Windows-specific block below mutates this; on other
-        // platforms the note is returned exactly as built.
-        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-        let mut note = match reason {
-            acp_thread::SandboxNotAppliedReason::DisabledForThisThread => {
-                "Note: this command ran WITHOUT an OS sandbox because the user allowed unsandboxed \
+    let sandbox_note = sandbox_not_applied.as_ref().map(|reason| match reason {
+        acp_thread::SandboxNotAppliedReason::DisabledForThisThread => {
+            "Note: this command ran WITHOUT an OS sandbox because the user allowed unsandboxed \
                  execution for the rest of this thread."
-                    .to_string()
-            }
-            acp_thread::SandboxNotAppliedReason::ErrorLinuxWsl(error) => format!(
-                "Note: this command ran WITHOUT an OS sandbox because one could not be \
-                 created ({}).",
-                error.user_facing_message()
-            ),
-        };
-        // On Windows, running without a sandbox also changes the interpreter:
-        // the sandboxed path runs the command under WSL's Linux shell, but
-        // every unsandboxed path that reaches here falls back to the host
-        // shell (Git Bash, or PowerShell/cmd when no bash is installed) against
-        // native Windows paths. The model writes commands for the WSL/Linux
-        // sandbox, so the loss of isolation isn't the whole story — warn it
-        // that the shell and path conventions differ too, or a command that
-        // worked sandboxed may silently misbehave or fail here.
-        #[cfg(target_os = "windows")]
-        {
-            note.push(' ');
-            note.push_str(
-                "It also ran under the host shell (Git Bash, or PowerShell/cmd when no bash is \
-                 installed) instead of WSL's Linux shell, so the interpreter and path \
-                 conventions differ from the sandbox: Linux-only commands and `/mnt/...` paths \
-                 may fail. Rewrite the command for the host shell if it doesn't work.",
-            );
+                .to_string()
         }
-        note
+        acp_thread::SandboxNotAppliedReason::CreationFailed(error) => format!(
+            "Note: this command ran WITHOUT an OS sandbox because one could not be \
+                 created ({}).",
+            error.user_facing_message()
+        ),
     });
 
     let terminal_id = terminal.id(cx).map_err(|e| e.to_string())?;
@@ -1149,7 +1048,11 @@ async fn prepare_terminal_tool(
         }
     });
 
-    Ok(std::ops::ControlFlow::Continue((terminal, sandbox_note)))
+    Ok(std::ops::ControlFlow::Continue((
+        terminal,
+        sandbox_note,
+        output_byte_limit,
+    )))
 }
 
 async fn finish_terminal_tool(
@@ -1158,6 +1061,7 @@ async fn finish_terminal_tool(
     reservation: Option<TerminalTaskReservation>,
     input: TerminalToolRequest,
     sandbox_note: Option<String>,
+    output_byte_limit: Option<u64>,
     event_stream: ToolCallEventStream,
     yield_ms: u64,
     cx: &mut AsyncApp,
@@ -1241,7 +1145,14 @@ async fn finish_terminal_tool(
 
     let output = terminal.current_output(cx).map_err(|e| e.to_string())?;
 
-    let result = process_content(output, &input.command, timed_out, user_stopped, selection);
+    let result = process_content(
+        output,
+        &input.command,
+        timed_out,
+        user_stopped,
+        selection,
+        output_byte_limit,
+    );
     Ok(match sandbox_note {
         Some(note) => format!("{note}\n\n{result}"),
         None => result,
@@ -1349,13 +1260,13 @@ fn network_request_to_sandbox_network_access(
         NetworkRequest::None => acp_thread::SandboxNetworkAccess::None,
         NetworkRequest::AnyHost => acp_thread::SandboxNetworkAccess::All,
         NetworkRequest::Hosts(hosts) => {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             {
                 acp_thread::SandboxNetworkAccess::Restricted(http_proxy::Allowlist::from_patterns(
                     hosts.iter().cloned(),
                 ))
             }
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
             {
                 let _ = hosts;
                 acp_thread::SandboxNetworkAccess::None
@@ -1457,31 +1368,48 @@ pub(super) fn process_content(
     timed_out: bool,
     user_stopped: bool,
     selection: TerminalOutputSelection,
+    output_byte_limit: Option<u64>,
 ) -> String {
-    let content = output.output.trim();
-    let content = select_terminal_output_lines(content, selection);
-    let is_empty = content.is_empty();
+    let trimmed = output.output.trim();
+    let selected = select_terminal_output_lines(trimmed, selection);
+    let is_empty = selected.is_empty();
 
     // On Windows, recognize the kernel-style diagnostics WSL prints when a
     // command tries to launch a Windows executable inside the sandbox (where
     // interop is deliberately disabled). They're noise the model can't act on,
     // so we explain what actually happened.
     #[cfg(target_os = "windows")]
-    let interop_blocked = wsl_interop_blocked(&content);
+    let interop_blocked = wsl_interop_blocked(&selected);
     #[cfg(not(target_os = "windows"))]
     let interop_blocked = false;
 
-    let content = format!("```\n{content}\n```");
-    let content = if output.truncated {
-        format!(
-            "Command output too long. The last {} bytes:\n\n{content}",
-            content.len(),
-        )
+    // The terminal truncates on a UTF-8 boundary, so the retained prefix can
+    // end up empty even though output was discarded (e.g. the limit lands
+    // inside a multi-byte character). Report the truncation in that case too.
+    let truncation_note = if output.truncated {
+        let retained_bytes = trimmed.len();
+        let limit = output_byte_limit.unwrap_or(retained_bytes as u64);
+        let mut note = format!(
+            "Command output too long: showing only the first {retained_bytes} bytes, truncated at the {limit}-byte limit."
+        );
+        if !user_stopped {
+            note.push_str(
+                "\n\nIf the part you need appears later in the output, re-run the command with tail_lines - only if it is safe to repeat.",
+            );
+        }
+        Some(note)
     } else {
-        content
+        None
     };
 
-    let content = if user_stopped {
+    let fenced = format!("```\n{selected}\n```");
+    let content = if let Some(note) = &truncation_note {
+        format!("{note}\n\n{fenced}")
+    } else {
+        fenced
+    };
+
+    let result = if user_stopped {
         if is_empty {
             "The user stopped this command. No output was captured before stopping.\n\n\
             Since the user intentionally interrupted this command, ask them what they would like to do next \
@@ -1523,8 +1451,8 @@ pub(super) fn process_content(
                     format!("Command \"{command}\" failed with exit code {}.", exit_code)
                 } else {
                     format!(
-                        "Command \"{command}\" failed with exit code {}.\n\n{content}",
-                        exit_code
+                        "Command \"{command}\" failed with exit code {}.\n\n{}",
+                        exit_code, content
                     )
                 }
             }
@@ -1540,7 +1468,16 @@ pub(super) fn process_content(
             }
         }
     };
-    content
+
+    if is_empty {
+        if let Some(note) = truncation_note {
+            format!("{result}\n\n{note}")
+        } else {
+            result
+        }
+    } else {
+        result
+    }
 }
 
 fn working_dir(cd: &str, project: &Entity<Project>, cx: &mut App) -> Result<Option<PathBuf>> {
@@ -1826,6 +1763,7 @@ mod tests {
             false,
             true,
             TerminalOutputSelection::default(),
+            Some(agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES),
         );
 
         assert!(
@@ -1841,6 +1779,111 @@ mod tests {
         assert!(
             result.contains("ask them what they would like to do"),
             "Should instruct agent to ask user, got: {}",
+            result
+        );
+    }
+
+    #[test]
+    fn test_process_content_truncated_message_reports_configured_limit() {
+        let output = ProcessOutput::new("partial output".to_string(), true)
+            .exit_status(acp_v2::TerminalExitStatus::new().exit_code(0));
+
+        let result = process_content(
+            output,
+            "noisy command",
+            false,
+            false,
+            TerminalOutputSelection::default(),
+            Some(4096),
+        );
+
+        assert!(
+            result.contains("showing only the first 14 bytes"),
+            "Expected the retained byte count in the truncation notice, got: {}",
+            result
+        );
+        assert!(
+            result.contains("truncated at the 4096-byte limit"),
+            "Expected the configured limit in the truncation notice, got: {}",
+            result
+        );
+        assert!(
+            result.contains("tail_lines"),
+            "Expected a hint to re-run with tail_lines, got: {}",
+            result
+        );
+        assert!(
+            result.contains("only if it is safe to repeat"),
+            "Expected the re-run hint to be qualified, got: {}",
+            result
+        );
+        assert!(
+            result.contains("partial output"),
+            "Expected output to be included, got: {}",
+            result
+        );
+    }
+
+    #[test]
+    fn test_process_content_truncated_user_stopped_omits_rerun_hint() {
+        let output = ProcessOutput::new("partial output".to_string(), true)
+            .exit_status(acp_v2::TerminalExitStatus::new().exit_code(0));
+
+        let result = process_content(
+            output,
+            "noisy command",
+            false,
+            true,
+            TerminalOutputSelection::default(),
+            Some(4096),
+        );
+
+        assert!(
+            result.contains("user stopped"),
+            "Expected 'user stopped' message, got: {}",
+            result
+        );
+        assert!(
+            result.contains("truncated at the 4096-byte limit"),
+            "Expected truncation notice despite user stop, got: {}",
+            result
+        );
+        assert!(
+            !result.contains("re-run the command with tail_lines"),
+            "Expected no re-run hint for a user-stopped command, got: {}",
+            result
+        );
+    }
+
+    #[test]
+    fn test_process_content_truncated_with_empty_retained_output_keeps_notice() {
+        // A limit landing inside a multi-byte character (or 0) retains no
+        // text, but the truncation must still be reported.
+        let output = ProcessOutput::new("".to_string(), true)
+            .exit_status(acp_v2::TerminalExitStatus::new().exit_code(0));
+
+        let result = process_content(
+            output,
+            "noisy command",
+            false,
+            false,
+            TerminalOutputSelection::default(),
+            Some(0),
+        );
+
+        assert!(
+            result.contains("Command executed successfully."),
+            "Expected the success status, got: {}",
+            result
+        );
+        assert!(
+            result.contains("showing only the first 0 bytes"),
+            "Expected truncation notice despite empty retained output, got: {}",
+            result
+        );
+        assert!(
+            result.contains("truncated at the 0-byte limit"),
+            "Expected the zero limit to be reported, got: {}",
             result
         );
     }
@@ -2066,6 +2109,7 @@ mod tests {
                 head_lines: Some(1),
                 tail_lines: Some(1),
             },
+            None,
         );
 
         assert_eq!(result, "```\none\n\nfour\n```");
@@ -2085,6 +2129,7 @@ mod tests {
                 head_lines: None,
                 tail_lines: Some(1),
             },
+            None,
         );
 
         assert!(result.contains("failed with exit code 1"));
@@ -2106,6 +2151,7 @@ mod tests {
                 head_lines: Some(1),
                 tail_lines: None,
             },
+            None,
         );
 
         assert!(result.contains("timed out"));
@@ -2127,6 +2173,7 @@ mod tests {
                 head_lines: None,
                 tail_lines: Some(1),
             },
+            None,
         );
 
         assert!(result.contains("user stopped"));
@@ -2150,6 +2197,7 @@ mod tests {
                 head_lines: Some(1),
                 tail_lines: Some(1),
             },
+            None,
         );
 
         assert!(!result.contains("Showing"));
@@ -2167,6 +2215,7 @@ mod tests {
             false,
             true,
             TerminalOutputSelection::default(),
+            Some(agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES),
         );
 
         assert!(
@@ -2191,6 +2240,7 @@ mod tests {
             true,
             false,
             TerminalOutputSelection::default(),
+            Some(agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES),
         );
 
         assert!(
@@ -2215,6 +2265,7 @@ mod tests {
             true,
             false,
             TerminalOutputSelection::default(),
+            Some(agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES),
         );
 
         assert!(
@@ -2240,6 +2291,7 @@ mod tests {
             false,
             false,
             TerminalOutputSelection::default(),
+            Some(agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES),
         );
 
         assert!(
@@ -2265,6 +2317,7 @@ mod tests {
             false,
             false,
             TerminalOutputSelection::default(),
+            Some(agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES),
         );
 
         assert!(
@@ -2285,6 +2338,7 @@ mod tests {
             false,
             false,
             TerminalOutputSelection::default(),
+            Some(agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES),
         );
 
         assert!(
@@ -2310,6 +2364,7 @@ mod tests {
             false,
             false,
             TerminalOutputSelection::default(),
+            Some(agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES),
         );
 
         assert!(
@@ -2329,6 +2384,7 @@ mod tests {
             false,
             false,
             TerminalOutputSelection::default(),
+            Some(agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES),
         );
 
         assert!(
@@ -2353,6 +2409,7 @@ mod tests {
             false,
             false,
             TerminalOutputSelection::default(),
+            Some(agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES),
         );
 
         assert!(
@@ -2797,8 +2854,56 @@ mod tests {
         assert_eq!(result, "```\ncommand output\n```");
         assert_eq!(
             environment.terminal_output_limits(),
-            vec![Some(COMMAND_OUTPUT_LIMIT)]
+            vec![Some(agent_settings::DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES)]
         );
+    }
+
+    #[gpui::test]
+    async fn test_run_uses_configured_terminal_output_limit_bytes(cx: &mut gpui::TestAppContext) {
+        crate::tests::init_test(cx);
+
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/root", serde_json::json!({})).await;
+        let project = project::Project::test(fs, ["/root".as_ref()], cx).await;
+
+        let output = ProcessOutput::new("command output".to_string(), false)
+            .exit_status(acp_v2::TerminalExitStatus::new().exit_code(0));
+        let environment = std::rc::Rc::new(cx.update(|cx| {
+            crate::tests::FakeThreadEnvironment::default().with_terminal(
+                crate::tests::FakeTerminalHandle::new_with_immediate_exit(cx, 0)
+                    .with_output(output),
+            )
+        }));
+
+        cx.update(|cx| {
+            let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
+            settings.tool_permissions.default = settings::ToolPermissionMode::Allow;
+            settings.tool_permissions.tools.remove(TerminalTool::NAME);
+            settings.terminal_output_limit_bytes = 4096;
+            agent_settings::AgentSettings::override_global(settings, cx);
+        });
+
+        #[allow(clippy::arc_with_non_send_sync)]
+        let tool = std::sync::Arc::new(TerminalTool::new(project, environment.clone()));
+        let (event_stream, mut rx) = crate::ToolCallEventStream::test();
+
+        let task = cx.update(|cx| {
+            tool.run(
+                crate::ToolInput::resolved(TerminalToolInput {
+                    command: "echo output".to_string(),
+                    cd: "root".to_string(),
+                    timeout_ms: None,
+                    ..Default::default()
+                }),
+                event_stream,
+                cx,
+            )
+        });
+
+        rx.expect_update_fields().await;
+        let result = task.await.expect("terminal command should succeed");
+        assert_eq!(result, "```\ncommand output\n```");
+        assert_eq!(environment.terminal_output_limits(), vec![Some(4096)]);
     }
 
     #[gpui::test]
@@ -3408,7 +3513,7 @@ mod tests {
                 "file.txt".to_string(),
             ],
             Some(base.as_path()),
-            cfg!(windows),
+            false,
         );
         assert_eq!(
             joined,
@@ -3429,11 +3534,7 @@ mod tests {
         } else {
             "/abs/keep"
         };
-        let joined = join_write_paths(
-            &[abs.to_string(), "relative/drop".to_string()],
-            None,
-            cfg!(windows),
-        );
+        let joined = join_write_paths(&[abs.to_string(), "relative/drop".to_string()], None, false);
         assert_eq!(joined, vec![PathBuf::from(abs)]);
     }
 
@@ -3487,7 +3588,7 @@ mod tests {
                 },
             ],
             Some(base.as_path()),
-            cfg!(windows),
+            false,
         );
         let expected_escape = if cfg!(windows) {
             PathBuf::from("C:\\escape")
@@ -4116,14 +4217,14 @@ mod tests {
             other => panic!("expected unrestricted network access, got {other:?}"),
         }
 
-        // macOS and Linux confine host requests through the allowlist proxy.
+        // Platforms with a sandbox confine host requests through the allowlist proxy.
         match network_request_to_sandbox_network_access(&host_request(&["github.com"])) {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             acp_thread::SandboxNetworkAccess::Restricted(allowlist) => {
                 assert!(allowlist.allows("github.com"));
                 assert!(!allowlist.allows("example.com"));
             }
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
             acp_thread::SandboxNetworkAccess::None => {}
             other => panic!("unexpected network access for host request, got {other:?}"),
         }

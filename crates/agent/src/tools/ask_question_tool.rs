@@ -1,4 +1,5 @@
 use acp_thread::AcpThread;
+use agent_client_protocol::schema::IndexMap;
 use agent_client_protocol::v2::schema as acp;
 use futures::FutureExt as _;
 use gpui::{App, SharedString, Task, WeakEntity};
@@ -147,10 +148,8 @@ impl AskQuestionTool {
             }
         };
         acp::CreateElicitationResponse::new(acp::ElicitationAction::Accept(
-            acp::ElicitationAcceptAction::new().content(std::collections::BTreeMap::from([(
-                ANSWER_FIELD.to_string(),
-                value,
-            )])),
+            acp::ElicitationAcceptAction::new()
+                .content(IndexMap::from([(ANSWER_FIELD.to_string(), value)])),
         ))
     }
 
@@ -252,7 +251,7 @@ impl AskQuestionTool {
                     };
                 };
                 if !input.options.is_empty()
-                    && let Some(freeform) = content.remove(FREEFORM_ANSWER_FIELD)
+                    && let Some(freeform) = content.shift_remove(FREEFORM_ANSWER_FIELD)
                 {
                     match freeform {
                         acp::ElicitationContentValue::String(answer) => {
@@ -269,7 +268,7 @@ impl AskQuestionTool {
                         }
                     }
                 }
-                let Some(answer) = content.remove(ANSWER_FIELD) else {
+                let Some(answer) = content.shift_remove(ANSWER_FIELD) else {
                     return AskQuestionToolOutput::Error {
                         error: "The submitted response did not contain an answer.".into(),
                     };
@@ -514,7 +513,6 @@ impl AgentTool for AskQuestionTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     fn option(value: &str, label: &str) -> AskQuestionOption {
         AskQuestionOption {
@@ -578,7 +576,7 @@ mod tests {
                 FREEFORM_ANSWER_FIELD
             };
             let response = acp::CreateElicitationResponse::new(acp::ElicitationAction::Accept(
-                acp::ElicitationAcceptAction::new().content(BTreeMap::from([(
+                acp::ElicitationAcceptAction::new().content(IndexMap::from([(
                     field.into(),
                     acp::ElicitationContentValue::from("Use an embedded database instead"),
                 )])),
@@ -603,7 +601,7 @@ mod tests {
             };
             for freeform in ["An alternative", "  "] {
                 let response = acp::CreateElicitationResponse::new(acp::ElicitationAction::Accept(
-                    acp::ElicitationAcceptAction::new().content(BTreeMap::from([
+                    acp::ElicitationAcceptAction::new().content(IndexMap::from([
                         (ANSWER_FIELD.into(), selected.clone()),
                         (FREEFORM_ANSWER_FIELD.into(), freeform.into()),
                     ])),
@@ -623,13 +621,13 @@ mod tests {
                 );
             }
             for content in [
-                BTreeMap::new(),
-                BTreeMap::from([(FREEFORM_ANSWER_FIELD.into(), "  ".into())]),
-                BTreeMap::from([(
+                IndexMap::new(),
+                IndexMap::from([(FREEFORM_ANSWER_FIELD.into(), "  ".into())]),
+                IndexMap::from([(
                     FREEFORM_ANSWER_FIELD.into(),
                     acp::ElicitationContentValue::StringArray(vec!["text".into()]),
                 )]),
-                BTreeMap::from([(ANSWER_FIELD.into(), "unknown".into())]),
+                IndexMap::from([(ANSWER_FIELD.into(), "unknown".into())]),
             ] {
                 let response = acp::CreateElicitationResponse::new(acp::ElicitationAction::Accept(
                     acp::ElicitationAcceptAction::new().content(content),
@@ -901,7 +899,7 @@ mod tests {
     fn responses_distinguish_answer_decline_and_cancel() {
         let text_input = AskQuestionTool::validate_input(input(Vec::new(), false)).unwrap();
         let accepted = acp::CreateElicitationResponse::new(acp::ElicitationAction::Accept(
-            acp::ElicitationAcceptAction::new().content(BTreeMap::from([(
+            acp::ElicitationAcceptAction::new().content(IndexMap::from([(
                 ANSWER_FIELD.to_string(),
                 acp::ElicitationContentValue::from("PostgreSQL"),
             )])),

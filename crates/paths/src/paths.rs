@@ -1,9 +1,11 @@
 //! Paths to locations used by Zed.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, OnceLock};
 
+use serde::{Deserialize, Serialize};
 use util::paths::SanitizedPath;
 pub use util::paths::home_dir;
 use util::rel_path::RelPath;
@@ -50,6 +52,154 @@ pub const APP_NAME_LOWERCASE: &str = {
 /// This is used to override the default data directory location.
 /// The directory will be created if it doesn't exist when set.
 static CUSTOM_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// The active profile name, set once at startup before any path is read.
+static PROFILE: OnceLock<String> = OnceLock::new();
+
+/// The data directory shared by all profiles (the default profile's data dir).
+static BASE_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// The name of the implicit default profile, which uses the base data directory.
+pub const DEFAULT_PROFILE: &str = "default";
+
+/// Sets the active profile name. Must be called before any path is resolved.
+pub fn set_profile(profile: Option<String>) {
+    if let Some(profile) = profile {
+        let _ = PROFILE.set(profile);
+    }
+}
+
+/// The active profile name, if any.
+pub fn profile() -> Option<&'static str> {
+    PROFILE.get().map(String::as_str)
+}
+
+/// Sets the data directory shared by all profiles.
+pub fn set_base_data_dir(dir: PathBuf) {
+    let _ = BASE_DATA_DIR.set(dir);
+}
+
+/// The data directory shared by all profiles.
+pub fn base_data_dir() -> &'static PathBuf {
+    BASE_DATA_DIR.get().unwrap_or_else(|| data_dir())
+}
+
+/// Whether `name` can be used as a profile directory name.
+pub fn is_valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// The data directory for a named profile under `base`.
+pub fn profile_data_dir(base: &Path, profile: &str) -> PathBuf {
+    base.join("profiles").join(profile)
+}
+
+/// Infers a profile name from a data directory laid out as `<base>/profiles/<name>`.
+pub fn profile_from_data_dir(dir: &Path) -> Option<String> {
+    let name = dir.file_name()?.to_str()?;
+    let parent = dir.parent()?;
+    (parent.file_name()?.to_str()? == "profiles" && is_valid_profile_name(name))
+        .then(|| name.to_owned())
+}
+
+/// The shared registry of profiles and their folder assignments.
+pub fn profiles_registry_path() -> PathBuf {
+    base_data_dir().join("profiles.json")
+}
+
+/// Profiles and the folders assigned to them, shared across all profiles.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProfilesRegistry {
+    #[serde(default)]
+    pub profiles: Vec<String>,
+    /// Normalized folder path -> profile name. Missing means the default profile.
+    #[serde(default)]
+    pub folders: BTreeMap<String, String>,
+}
+
+impl ProfilesRegistry {
+    pub fn load() -> Self {
+        std::fs::read_to_string(profiles_registry_path())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = profiles_registry_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        std::fs::write(path, text)
+    }
+
+    /// Every profile name, starting with the default profile.
+    pub fn all_profiles(&self) -> Vec<String> {
+        let mut profiles = vec![DEFAULT_PROFILE.to_owned()];
+        for profile in &self.profiles {
+            if profile != DEFAULT_PROFILE && !profiles.contains(profile) {
+                profiles.push(profile.clone());
+            }
+        }
+        profiles
+    }
+
+    pub fn ensure_profile(&mut self, name: &str) {
+        if name != DEFAULT_PROFILE
+            && is_valid_profile_name(name)
+            && !self.profiles.iter().any(|p| p.as_str() == name)
+        {
+            self.profiles.push(name.to_owned());
+        }
+    }
+
+    pub fn remove_profile(&mut self, name: &str) {
+        self.profiles.retain(|profile| profile.as_str() != name);
+        self.folders.retain(|_, profile| profile.as_str() != name);
+    }
+
+    /// The profile assigned to `folder` or one of its ancestors, if any.
+    pub fn profile_for_folder(&self, folder: &Path) -> Option<&str> {
+        let folder = normalize_folder_key(folder);
+        self.folders
+            .iter()
+            .filter(|(key, _)| folder == key.as_str() || folder.starts_with(&format!("{key}/")))
+            .max_by_key(|(key, _)| key.len())
+            .map(|(_, profile)| profile.as_str())
+    }
+
+    pub fn assign_folder(&mut self, folder: &Path, profile: Option<&str>) {
+        let key = normalize_folder_key(folder);
+        match profile {
+            Some(profile) if profile != DEFAULT_PROFILE => {
+                self.folders.insert(key, profile.to_owned());
+            }
+            _ => {
+                self.folders.remove(&key);
+            }
+        }
+    }
+}
+
+fn normalize_folder_key(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut text = canonical.to_string_lossy().replace('\\', "/");
+    while text.len() > 1 && text.ends_with('/') {
+        text.pop();
+    }
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
 
 /// The resolved data directory, combining custom override or platform defaults.
 /// This is set once and cached for subsequent calls.
@@ -344,23 +494,6 @@ pub fn agents_file() -> &'static PathBuf {
     AGENTS_FILE.get_or_init(|| config_dir().join("AGENTS.md"))
 }
 
-/// User-facing display form of the user-global `AGENTS.md` file path —
-/// i.e. what a human should see in messages and prompts, with the
-/// platform's native path separator and home/config directory shorthand.
-///
-/// Windows doesn't recognize `~` as the home directory, so the env-var
-/// form (`%APPDATA%`) is used there instead. Note that this is the
-/// *typical* location: a user with `XDG_CONFIG_HOME` set or running in a
-/// Flatpak sandbox would see a different `agents_file()` at runtime than
-/// this displays. The display string trades that precision for
-/// readability in announcement copy.
-#[cfg(target_os = "windows")]
-pub const GLOBAL_AGENTS_FILE_DISPLAY: &str =
-    const_format::concatcp!("%APPDATA%\\", APP_NAME, "\\AGENTS.md");
-#[cfg(not(target_os = "windows"))]
-pub const GLOBAL_AGENTS_FILE_DISPLAY: &str =
-    const_format::concatcp!("~/.config/", APP_NAME_LOWERCASE, "/AGENTS.md");
-
 /// Returns the path to the extensions directory.
 ///
 /// This is where installed extensions are stored.
@@ -411,33 +544,6 @@ pub fn prompts_dir() -> &'static PathBuf {
             data_dir().join("prompts")
         }
     })
-}
-
-/// Returns the path to the prompt templates directory.
-///
-/// This is where the prompt templates for core features can be overridden with templates.
-///
-/// # Arguments
-///
-/// * `dev_mode` - If true, assumes the current working directory is the Zed repository.
-pub fn prompt_overrides_dir(repo_path: Option<&Path>) -> PathBuf {
-    if let Some(path) = repo_path {
-        let dev_path = path.join("assets").join("prompts");
-        if dev_path.exists() {
-            return dev_path;
-        }
-    }
-
-    static PROMPT_TEMPLATES_DIR: OnceLock<PathBuf> = OnceLock::new();
-    PROMPT_TEMPLATES_DIR
-        .get_or_init(|| {
-            if cfg!(target_os = "macos") {
-                config_dir().join("prompt_overrides")
-            } else {
-                data_dir().join("prompt_overrides")
-            }
-        })
-        .clone()
 }
 
 /// Returns the path to the languages directory.

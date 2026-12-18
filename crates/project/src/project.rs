@@ -14,6 +14,8 @@ pub mod manifest_tree;
 pub mod prettier_store;
 pub mod project_search;
 pub mod project_settings;
+mod registry_archive;
+mod registry_npm;
 pub mod search;
 pub mod task_inventory;
 pub mod task_store;
@@ -102,8 +104,8 @@ use lsp::{
 pub use lsp_command::EditPredictionDefinition;
 use lsp_command::*;
 use lsp_store::{CompletionDocumentation, LspFormatTarget, OpenLspBufferHandle};
+use managed_resources::ManagedResourceStore;
 pub use manifest_tree::ManifestProvidersStore;
-use node_runtime::NodeRuntime;
 use parking_lot::Mutex;
 pub use prettier_store::PrettierStore;
 use project_settings::{ProjectSettings, SettingsObserver, SettingsObserverEvent};
@@ -125,6 +127,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     future::Future,
+    mem,
     ops::{Not as _, Range},
     path::{Path, PathBuf},
     pin::pin,
@@ -138,7 +141,7 @@ use terminals::Terminals;
 use text::{Anchor, BufferId, Point, Rope};
 use toolchain_store::EmptyToolchainStore;
 use util::{
-    ResultExt as _, maybe,
+    ResultExt as _, canonical_float_bits, maybe,
     path_list::PathList,
     paths::{PathStyle, SanitizedPath},
     rel_path::RelPath,
@@ -242,7 +245,7 @@ pub struct Project {
     git_diff_debouncer: DebouncedDelay<Self>,
     remotely_created_models: Arc<Mutex<RemotelyCreatedModels>>,
     terminals: Terminals,
-    node: Option<NodeRuntime>,
+    node: Option<Entity<ManagedResourceStore>>,
     search_history: SearchHistory,
     search_included_history: SearchHistory,
     search_excluded_history: SearchHistory,
@@ -319,6 +322,7 @@ enum ProjectClientState {
     /// Multi-player mode but working on a remote project.
     Collab {
         sharing_has_stopped: bool,
+        host_reconnected: bool,
         capability: Capability,
         remote_id: u64,
         replica_id: ReplicaId,
@@ -330,6 +334,18 @@ enum ProjectClientState {
 pub struct ToastLink {
     pub label: &'static str,
     pub url: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResourceApprovalRequest {
+    pub request: managed_resources::ResourcePermissionRequest,
+    pub response: async_channel::Sender<bool>,
+}
+
+impl PartialEq for ResourceApprovalRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.request == other.request && self.response.same_channel(&other.response)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -364,6 +380,7 @@ pub enum Event {
         notification_id: SharedString,
     },
     LanguageServerPrompt(LanguageServerPromptRequest),
+    ResourceApproval(ResourceApprovalRequest),
     LanguageServerShowDocument(LanguageServerShowDocumentRequest),
     LanguageNotFound(Entity<Buffer>),
     ActiveEntryChanged(Option<ProjectEntryId>),
@@ -443,8 +460,6 @@ pub enum Event {
         source: BufferEditSource,
     },
 }
-
-pub struct AgentLocationChanged;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct ProjectPath {
@@ -556,10 +571,6 @@ pub enum CompletionIntent {
 }
 
 impl CompletionIntent {
-    pub fn is_complete(&self) -> bool {
-        self == &Self::Complete
-    }
-
     pub fn is_compose(&self) -> bool {
         self == &Self::Compose
     }
@@ -1039,10 +1050,10 @@ impl Eq for DocumentColor {}
 impl std::hash::Hash for DocumentColor {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.lsp_range.hash(state);
-        self.color.red.to_bits().hash(state);
-        self.color.green.to_bits().hash(state);
-        self.color.blue.to_bits().hash(state);
-        self.color.alpha.to_bits().hash(state);
+        canonical_float_bits(self.color.red).hash(state);
+        canonical_float_bits(self.color.green).hash(state);
+        canonical_float_bits(self.color.blue).hash(state);
+        canonical_float_bits(self.color.alpha).hash(state);
         self.resolved.hash(state);
         self.color_presentations.hash(state);
     }
@@ -1171,9 +1182,9 @@ impl DirectoryLister {
 
     pub fn path_style(&self, cx: &App) -> PathStyle {
         match self {
-            Self::Local(project, ..) | Self::Project(project, ..) => {
-                project.read(cx).path_style(cx)
-            }
+            // A local lister browses this machine's file system, even for a remote project.
+            Self::Local(..) => PathStyle::local(),
+            Self::Project(project) => project.read(cx).path_style(cx),
         }
     }
 }
@@ -1287,7 +1298,7 @@ impl Project {
 
     pub fn local(
         client: Arc<Client>,
-        node: NodeRuntime,
+        node: Entity<ManagedResourceStore>,
         user_store: Entity<UserStore>,
         languages: Arc<LanguageRegistry>,
         fs: Arc<dyn Fs>,
@@ -1492,7 +1503,7 @@ impl Project {
     pub fn remote(
         remote: Entity<RemoteClient>,
         client: Arc<Client>,
-        node: NodeRuntime,
+        node: Entity<ManagedResourceStore>,
         user_store: Entity<UserStore>,
         languages: Arc<LanguageRegistry>,
         fs: Arc<dyn Fs>,
@@ -1747,6 +1758,7 @@ impl Project {
             remote_proto.add_entity_message_handler(Self::handle_global_skills_changed);
             remote_proto.add_entity_message_handler(Self::handle_telemetry_event);
             remote_proto.add_entity_request_handler(Self::handle_language_server_prompt_request);
+            remote_proto.add_entity_request_handler(Self::handle_resource_approval_request);
             remote_proto
                 .add_entity_request_handler(Self::handle_language_server_show_document_request);
             remote_proto.add_entity_message_handler(Self::handle_hide_toast);
@@ -1993,6 +2005,7 @@ impl Project {
                 collab_client: client.clone(),
                 client_state: ProjectClientState::Collab {
                     sharing_has_stopped: false,
+                    host_reconnected: false,
                     capability: Capability::ReadWrite,
                     remote_id,
                     replica_id,
@@ -2139,7 +2152,7 @@ impl Project {
         let project = cx.update(|cx| {
             Project::local(
                 client,
-                node_runtime::NodeRuntime::unavailable(),
+                cx.new(|_| ManagedResourceStore::default()),
                 user_store,
                 Arc::new(languages),
                 fs,
@@ -2215,7 +2228,7 @@ impl Project {
             Self::remote(
                 remote,
                 client,
-                NodeRuntime::unavailable(),
+                cx.new(|_| ManagedResourceStore::default()),
                 user_store,
                 Arc::new(LanguageRegistry::test(cx.background_executor().clone())),
                 client_fs,
@@ -2269,7 +2282,7 @@ impl Project {
         let project = cx.update(|cx| {
             Project::local(
                 client,
-                node_runtime::NodeRuntime::unavailable(),
+                cx.new(|_| ManagedResourceStore::default()),
                 user_store,
                 Arc::new(languages),
                 fs,
@@ -2301,6 +2314,7 @@ impl Project {
     pub fn mark_as_collab_for_testing(&mut self) {
         self.client_state = ProjectClientState::Collab {
             sharing_has_stopped: false,
+            host_reconnected: false,
             capability: Capability::ReadWrite,
             remote_id: 0,
             replica_id: clock::ReplicaId::new(1),
@@ -2413,7 +2427,7 @@ impl Project {
     }
 
     #[inline]
-    pub fn node_runtime(&self) -> Option<&NodeRuntime> {
+    pub fn managed_resources(&self) -> Option<&Entity<ManagedResourceStore>> {
         self.node.as_ref()
     }
 
@@ -3032,6 +3046,9 @@ impl Project {
         if let Some(remote_id) = self.remote_id() {
             self.git_store.update(cx, |git_store, cx| {
                 git_store.shared(remote_id, self.collab_client.clone().into(), cx)
+            });
+            self.settings_observer.update(cx, |settings_observer, cx| {
+                settings_observer.shared(remote_id, self.collab_client.clone().into(), cx)
             });
         }
         cx.emit(Event::Reshared);
@@ -4866,14 +4883,14 @@ impl Project {
         })
     }
 
-    pub fn completions<T: ToOffset + ToPointUtf16>(
+    pub fn completions<T: ToOffset>(
         &self,
         buffer: &Entity<Buffer>,
         position: T,
         context: CompletionContext,
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<CompletionResponse>>> {
-        let position = position.to_point_utf16(buffer.read(cx));
+        let position = buffer.read(cx).anchor_after(position);
         self.lsp_store.update(cx, |lsp_store, cx| {
             lsp_store.completions(buffer, position, context, cx)
         })
@@ -5820,6 +5837,12 @@ impl Project {
             });
 
             if is_host {
+                if let ProjectClientState::Collab {
+                    host_reconnected, ..
+                } = &mut this.client_state
+                {
+                    *host_reconnected = true;
+                }
                 this.buffer_store
                     .update(cx, |buffer_store, _| buffer_store.discard_incomplete());
                 this.enqueue_buffer_ordered_message(BufferOrderedMessage::Resync)
@@ -5870,11 +5893,18 @@ impl Project {
         this.update(&mut cx, |this, cx| {
             // Don't handle messages that were sent before the response to us joining the project
             if envelope.message_id > this.join_project_response_message_id {
+                let host_reconnected = match &mut this.client_state {
+                    ProjectClientState::Collab {
+                        host_reconnected, ..
+                    } => mem::take(host_reconnected),
+                    ProjectClientState::Local | ProjectClientState::Shared { .. } => false,
+                };
                 cx.update_global::<SettingsStore, _>(|store, cx| {
                     for worktree_metadata in &envelope.payload.worktrees {
-                        store
-                            .clear_local_settings(WorktreeId::from_proto(worktree_metadata.id), cx)
-                            .log_err();
+                        let worktree_id = WorktreeId::from_proto(worktree_metadata.id);
+                        if host_reconnected || this.worktree_for_id(worktree_id, cx).is_none() {
+                            store.clear_local_settings(worktree_id, cx).log_err();
+                        }
                     }
                 });
 
@@ -5942,6 +5972,25 @@ impl Project {
                 .log_err();
         });
         Ok(())
+    }
+
+    async fn handle_resource_approval_request(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ResourceApprovalRequest>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::ResourceApprovalResponse> {
+        let request = serde_json::from_str(&envelope.payload.request_json)?;
+        let (response, receiver) = async_channel::bounded(1);
+        this.update(&mut cx, |_, cx| {
+            cx.emit(Event::ResourceApproval(ResourceApprovalRequest {
+                request,
+                response,
+            }));
+        });
+        drop(this);
+        Ok(proto::ResourceApprovalResponse {
+            allowed: receiver.recv().await.unwrap_or(false),
+        })
     }
 
     async fn handle_language_server_prompt_request(
@@ -7525,4 +7574,46 @@ fn provide_inline_values(
     }
 
     variables
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hash::{BuildHasher, RandomState};
+
+    use super::*;
+
+    #[test]
+    fn document_color_hash_agrees_with_equality_on_signed_zero() {
+        let color = DocumentColor {
+            lsp_range: lsp::Range::default(),
+            color: lsp::Color {
+                red: 0.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 0.0,
+            },
+            resolved: false,
+            color_presentations: Vec::new(),
+        };
+        let hasher = RandomState::new();
+        for [red, green, blue, alpha] in [
+            [-0.0, 0.0, 0.0, 0.0],
+            [0.0, -0.0, 0.0, 0.0],
+            [0.0, 0.0, -0.0, 0.0],
+            [0.0, 0.0, 0.0, -0.0],
+            [-0.0; 4],
+        ] {
+            let negated = DocumentColor {
+                color: lsp::Color {
+                    red,
+                    green,
+                    blue,
+                    alpha,
+                },
+                ..color.clone()
+            };
+            assert_eq!(color, negated);
+            assert_eq!(hasher.hash_one(&color), hasher.hash_one(&negated));
+        }
+    }
 }

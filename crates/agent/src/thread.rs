@@ -57,7 +57,8 @@ use schemars::{JsonSchema, Schema};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use settings::{
-    LanguageModelSelection, Settings, SettingsStore, ToolPermissionMode, update_settings_file,
+    LanguageModelSelection, Settings, SettingsContent, SettingsStore, ToolPermissionMode,
+    update_settings_file,
 };
 use std::fmt::Write;
 use std::{
@@ -2127,6 +2128,30 @@ enum CompletionError {
     Other(#[from] anyhow::Error),
 }
 
+struct NewThreadSettings {
+    profile_id: AgentProfileId,
+    profile_downgraded_for_restricted_workspace: bool,
+    thinking_enabled: bool,
+    thinking_effort: Option<String>,
+    speed: Option<Speed>,
+}
+
+impl NewThreadSettings {
+    fn get(project: &Entity<Project>, cx: &App) -> Self {
+        let settings = AgentSettings::get_global(cx);
+        let (profile_id, profile_downgraded_for_restricted_workspace) =
+            Thread::profile_for_restricted_workspace(settings.default_profile.clone(), project, cx);
+        let default_model = settings.default_model.as_ref();
+        Self {
+            profile_id,
+            profile_downgraded_for_restricted_workspace,
+            thinking_enabled: default_model.is_some_and(|model| model.enable_thinking),
+            thinking_effort: default_model.and_then(|model| model.effort.clone()),
+            speed: default_model.and_then(|model| model.speed),
+        }
+    }
+}
+
 pub enum ThreadModel {
     Ready(LanguageModel),
     Unresolved(SelectedModel),
@@ -2220,6 +2245,8 @@ pub(crate) struct StreamingSaveKey {
     speed: Option<Speed>,
     thinking_enabled: bool,
     thinking_effort: Option<String>,
+    thread_only: bool,
+    profile_downgraded_for_restricted_workspace: bool,
     sandboxed_terminal_temp_dir: Option<PathBuf>,
     sandbox_grants: crate::db::DbSandboxGrants,
     step_progress: BTreeMap<String, crate::PlanStepStatus>,
@@ -2263,6 +2290,9 @@ pub struct Thread {
     initial_project_snapshot: Shared<Task<Option<Arc<ProjectSnapshot>>>>,
     pub(crate) context_server_registry: Entity<ContextServerRegistry>,
     profile_id: AgentProfileId,
+    /// Whether `profile_id` was downgraded to `minimal` at thread start because
+    /// the workspace is restricted. Used purely to surface a warning in the UI.
+    profile_downgraded_for_restricted_workspace: bool,
     project_context: Entity<ProjectContext>,
     pub(crate) templates: Arc<Templates>,
     model: ThreadModel,
@@ -2270,6 +2300,8 @@ pub struct Thread {
     thinking_enabled: bool,
     thinking_effort: Option<String>,
     speed: Option<Speed>,
+    /// Nothing changed in a thread-only thread is saved as a default.
+    thread_only: bool,
     prompt_capabilities_tx: watch::Sender<acp_v2::PromptCapabilities>,
     pub(crate) prompt_capabilities_rx: watch::Receiver<acp_v2::PromptCapabilities>,
     pub(crate) project: Entity<Project>,
@@ -2472,20 +2504,13 @@ impl Thread {
         action_log: Entity<ActionLog>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let settings = AgentSettings::get_global(cx);
-        let profile_id = settings.default_profile.clone();
-        let enable_thinking = settings
-            .default_model
-            .as_ref()
-            .is_some_and(|model| model.enable_thinking);
-        let thinking_effort = settings
-            .default_model
-            .as_ref()
-            .and_then(|model| model.effort.clone());
-        let speed = settings
-            .default_model
-            .as_ref()
-            .and_then(|model| model.speed);
+        let NewThreadSettings {
+            profile_id,
+            profile_downgraded_for_restricted_workspace,
+            thinking_enabled,
+            thinking_effort,
+            speed,
+        } = NewThreadSettings::get(&project, cx);
         let (prompt_capabilities_tx, prompt_capabilities_rx) =
             watch::channel(Self::prompt_capabilities(model.as_ref()));
         let model = match model {
@@ -2522,13 +2547,15 @@ impl Thread {
             },
             context_server_registry,
             profile_id,
+            profile_downgraded_for_restricted_workspace,
             project_context,
             templates,
             model,
             summarization_model: None,
-            thinking_enabled: enable_thinking,
+            thinking_enabled,
             speed,
             thinking_effort,
+            thread_only: false,
             prompt_capabilities_tx,
             prompt_capabilities_rx,
             project,
@@ -2598,8 +2625,8 @@ impl Thread {
     }
 
     // Only used by Seatbelt-style sandboxes (macOS); Linux relies on bwrap's
-    // tmpfs `/tmp` and Windows on the WSL bwrap tmpfs, so neither needs a
-    // per-thread temp directory.
+    // tmpfs `/tmp` and Windows on the sandbox's own `%TEMP%`, so neither needs
+    // a per-thread temp directory.
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     pub(crate) fn sandboxed_terminal_temp_dir(
         &mut self,
@@ -3084,12 +3111,15 @@ impl Thread {
             initial_project_snapshot: Task::ready(db_thread.initial_project_snapshot).shared(),
             context_server_registry,
             profile_id,
+            profile_downgraded_for_restricted_workspace: db_thread
+                .profile_downgraded_for_restricted_workspace,
             project_context,
             templates,
             model,
             summarization_model: None,
             thinking_enabled: db_thread.thinking_enabled,
             thinking_effort: db_thread.thinking_effort,
+            thread_only: db_thread.thread_only,
             speed: db_thread.speed,
             project,
             action_log,
@@ -3285,6 +3315,9 @@ impl Thread {
             speed: self.speed,
             thinking_enabled: self.thinking_enabled,
             thinking_effort: self.thinking_effort.clone(),
+            thread_only: self.thread_only,
+            profile_downgraded_for_restricted_workspace: self
+                .profile_downgraded_for_restricted_workspace,
             draft_prompt: self.draft_prompt.clone(),
             ui_scroll_position: self.ui_scroll_position.map(|lo| {
                 crate::db::SerializedScrollPosition {
@@ -3326,6 +3359,9 @@ impl Thread {
             speed: self.speed,
             thinking_enabled: self.thinking_enabled,
             thinking_effort: self.thinking_effort.clone(),
+            thread_only: self.thread_only,
+            profile_downgraded_for_restricted_workspace: self
+                .profile_downgraded_for_restricted_workspace,
             sandboxed_terminal_temp_dir: self.sandboxed_terminal_temp_dir.clone(),
             sandbox_grants: self.sandbox_grants.borrow().to_db(),
             step_progress: self.step_progress.clone(),
@@ -4361,8 +4397,8 @@ impl Thread {
         self.speed
     }
 
-    pub fn set_speed(&mut self, speed: Speed, cx: &mut Context<Self>) {
-        self.speed = Some(speed);
+    pub fn set_speed(&mut self, speed: Option<Speed>, cx: &mut Context<Self>) {
+        self.speed = speed;
 
         for subagent in &self.running_subagents {
             subagent
@@ -4374,6 +4410,75 @@ impl Thread {
                 .ok();
         }
         cx.notify();
+    }
+
+    pub fn is_thread_only(&self) -> bool {
+        self.thread_only
+    }
+
+    pub fn mark_thread_only(&mut self, cx: &mut Context<Self>) {
+        self.thread_only = true;
+        cx.notify();
+    }
+
+    pub fn save_default_model(&self, cx: &App) {
+        let Some(model) = self.model() else {
+            return;
+        };
+        let selection = LanguageModelSelection {
+            provider: model.provider_id().0.to_string().into(),
+            model: model.id().0.to_string(),
+            enable_thinking: self.thinking_enabled,
+            effort: self.thinking_effort.clone(),
+            speed: self.speed,
+        };
+        self.write_default(cx, move |settings| {
+            settings.agent.get_or_insert_default().set_model(selection);
+        });
+    }
+
+    pub fn save_default_profile(&self, cx: &App) {
+        let profile_id = self.profile_id.clone();
+        self.write_default(cx, move |settings| {
+            settings
+                .agent
+                .get_or_insert_default()
+                .set_profile(profile_id.0);
+        });
+    }
+
+    /// Saves a change to the thread's thinking, effort or speed to the matching
+    /// favorite model, and to the default model when the thread is on it.
+    pub fn save_model_options(
+        &self,
+        cx: &App,
+        update: impl 'static + Send + Fn(&mut LanguageModelSelection),
+    ) {
+        let Some(model) = self.model() else {
+            return;
+        };
+        let provider_id = model.provider_id().0.to_string();
+        let model_id = model.id().0.to_string();
+        self.write_default(cx, move |settings| {
+            let Some(agent) = settings.agent.as_mut() else {
+                return;
+            };
+            agent.update_default_model(&provider_id, &model_id, &update);
+            agent.update_favorite_model(&provider_id, &model_id, &update);
+        });
+    }
+
+    /// Thread-only threads and subagents save no defaults. Nothing else checks
+    /// that, so every default a thread saves has to go through here.
+    fn write_default(&self, cx: &App, update: impl 'static + Send + FnOnce(&mut SettingsContent)) {
+        if self.thread_only || self.is_subagent() {
+            return;
+        }
+        update_settings_file(
+            self.project.read(cx).fs().clone(),
+            cx,
+            move |settings, _cx| update(settings),
+        );
     }
 
     pub fn last_message(&self) -> Option<&Message> {
@@ -4514,6 +4619,39 @@ impl Thread {
         &self.profile_id
     }
 
+    /// Whether this thread's profile was downgraded to `minimal` at thread start
+    /// because the workspace is restricted.
+    pub fn profile_was_downgraded(&self) -> bool {
+        self.profile_downgraded_for_restricted_workspace
+    }
+
+    /// Computes the profile a thread should start with, given the user's chosen
+    /// profile. In a restricted workspace, the built-in `write`/`ask` profiles
+    /// are downgraded to `minimal` — but only when both the chosen profile and
+    /// `minimal` are unmodified, shipped defaults, so we never override a user's
+    /// custom or customized profiles.
+    ///
+    /// Returns the (possibly downgraded) profile and whether a downgrade
+    /// happened.
+    fn profile_for_restricted_workspace(
+        profile_id: AgentProfileId,
+        project: &Entity<Project>,
+        cx: &App,
+    ) -> (AgentProfileId, bool) {
+        let is_write_or_ask = profile_id.as_str() == builtin_profiles::WRITE
+            || profile_id.as_str() == builtin_profiles::ASK;
+        let minimal = AgentProfileId(builtin_profiles::MINIMAL.into());
+        if is_write_or_ask
+            && TrustedWorktrees::has_restricted_worktrees(&project.read(cx).worktree_store(), cx)
+            && AgentProfileSettings::is_unmodified_default(&profile_id, cx)
+            && AgentProfileSettings::is_unmodified_default(&minimal, cx)
+        {
+            (minimal, true)
+        } else {
+            (profile_id, false)
+        }
+    }
+
     /// How far this thread's project being untrusted limits its tools.
     ///
     /// Worked out again for every request rather than once when the thread
@@ -4537,6 +4675,10 @@ impl Thread {
     }
 
     pub fn set_profile(&mut self, profile_id: AgentProfileId, cx: &mut Context<Self>) {
+        // An explicit selection means any earlier automatic downgrade no longer
+        // applies, even if the user re-selects the same profile.
+        self.profile_downgraded_for_restricted_workspace = false;
+
         if self.profile_id == profile_id {
             return;
         }
@@ -4598,6 +4740,63 @@ impl Thread {
         tasks
             .reveal_task(task_id, cx)
             .map_err(|error| anyhow!(error))
+    }
+
+    fn model_to_reset_to(&self, cx: &App) -> Option<LanguageModel> {
+        if !self.thread_only {
+            return None;
+        }
+        LanguageModelRegistry::read_global(cx).authenticated_default_model(cx)
+    }
+
+    /// Makes what a thread-only thread is on the user's defaults and ends
+    /// thread-only mode.
+    pub fn save_as_defaults(&mut self, cx: &mut Context<Self>) {
+        if !self.thread_only {
+            return;
+        }
+        self.thread_only = false;
+        self.save_default_model(cx);
+        let enable_thinking = self.thinking_enabled;
+        let effort = self.thinking_effort.clone();
+        let speed = self.speed;
+        self.save_model_options(cx, move |model| {
+            model.enable_thinking = enable_thinking;
+            model.effort = effort.clone();
+            model.speed = speed;
+        });
+        // An automatic downgrade isn't a profile the user chose.
+        if !self.profile_downgraded_for_restricted_workspace {
+            self.save_default_profile(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn can_reset_to_defaults(&self, cx: &App) -> bool {
+        self.model_to_reset_to(cx).is_some()
+    }
+
+    pub fn reset_to_defaults(&mut self, cx: &mut Context<Self>) {
+        let Some(model) = self.model_to_reset_to(cx) else {
+            return;
+        };
+        let NewThreadSettings {
+            profile_id,
+            profile_downgraded_for_restricted_workspace,
+            thinking_enabled,
+            thinking_effort,
+            speed,
+        } = NewThreadSettings::get(&self.project, cx);
+        self.set_profile(profile_id, cx);
+        self.profile_downgraded_for_restricted_workspace =
+            profile_downgraded_for_restricted_workspace;
+        self.set_thinking_enabled(thinking_enabled, cx);
+        self.set_thinking_effort(thinking_effort, cx);
+        self.set_speed(speed, cx);
+        // Last, since a new thread doesn't start on its profile's preferred model.
+        self.set_model(model, cx);
+        self.thread_only = false;
+        cx.notify();
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> Task<()> {
@@ -4801,9 +5000,9 @@ impl Thread {
         let input_tokens = total_input_tokens(usage);
 
         Some(acp_thread::TokenUsage {
-            max_tokens: model.max_token_count(),
+            max_tokens: Some(model.max_token_count()),
             max_output_tokens: model.max_output_tokens(),
-            used_tokens: usage.total_tokens(),
+            used_tokens: Some(usage.total_tokens()),
             input_tokens,
             output_tokens: usage.output_tokens,
         })
@@ -6228,6 +6427,7 @@ impl Thread {
                     tool_name: tool_use.name,
                     is_error: true,
                     output: None,
+                    loaded_tools: Vec::new(),
                 },
             )));
         };
@@ -6247,6 +6447,7 @@ impl Thread {
                         tool_name: tool_use.name,
                         is_error: true,
                         output: None,
+                        loaded_tools: Vec::new(),
                     },
                 )));
             }
@@ -6332,6 +6533,7 @@ impl Thread {
                          the user trusts the project.",
                     ))],
                     output: None,
+                    loaded_tools: Vec::new(),
                 },
             ));
         }
@@ -6402,6 +6604,7 @@ impl Thread {
                     is_error,
                     content: output.llm_output,
                     output: Some(output.raw_output),
+                    loaded_tools: Vec::new(),
                 },
             )
         })
@@ -6446,6 +6649,7 @@ impl Thread {
                     tool_name: tool_use.name,
                     is_error: true,
                     output: None,
+                    loaded_tools: Vec::new(),
                 },
             )));
         };
@@ -6527,6 +6731,12 @@ impl Thread {
 
     pub fn is_generating_title(&self) -> bool {
         self.pending_title_generation.is_some()
+    }
+
+    pub fn cancel_title_generation(&mut self, cx: &mut Context<Self>) {
+        if self.pending_title_generation.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub fn has_failed_title_generation(&self) -> bool {
@@ -6742,6 +6952,7 @@ impl Thread {
                             TOOL_CANCELED_MESSAGE.into(),
                         )],
                         output: None,
+                        loaded_tools: Vec::new(),
                     },
                 );
             }
@@ -7115,6 +7326,7 @@ impl Thread {
                 .as_ref()
                 .filter(|graph| !graph.is_plain_checklist())
                 .map(|graph| graph.outline()),
+            shell: crate::sandboxing::terminal_shell_name(self.project.read(cx), cx),
         }
         .render(&self.templates)
         .context("failed to build system prompt")
@@ -7630,7 +7842,8 @@ fn user_message_byte_len(message: &LanguageModelRequestMessage) -> usize {
             | MessageContent::RedactedThinking(_)
             | MessageContent::ToolResult(_)
             | MessageContent::ToolUse(_)
-            | MessageContent::Compaction(_) => 0,
+            | MessageContent::Compaction(_)
+            | MessageContent::ReasoningEffort { .. } => 0,
         })
         .sum()
 }
@@ -7655,7 +7868,7 @@ fn request_message_byte_len(message: &LanguageModelRequestMessage) -> usize {
                     LanguageModelToolResultContent::Image(image) => image.len(),
                 })
                 .sum(),
-            MessageContent::Compaction(_) => 0,
+            MessageContent::Compaction(_) | MessageContent::ReasoningEffort { .. } => 0,
         })
         .sum()
 }
@@ -7680,7 +7893,8 @@ fn request_message_image_byte_len(message: &LanguageModelRequestMessage) -> usiz
             | MessageContent::Thinking { .. }
             | MessageContent::RedactedThinking(_)
             | MessageContent::ToolUse(_)
-            | MessageContent::Compaction(_) => 0,
+            | MessageContent::Compaction(_)
+            | MessageContent::ReasoningEffort { .. } => 0,
         })
         .sum()
 }
@@ -7717,7 +7931,8 @@ fn truncate_user_message_to_byte_budget(
             | MessageContent::RedactedThinking(_)
             | MessageContent::ToolResult(_)
             | MessageContent::ToolUse(_)
-            | MessageContent::Compaction(_) => {}
+            | MessageContent::Compaction(_)
+            | MessageContent::ReasoningEffort { .. } => {}
         }
     }
 
@@ -8940,9 +9155,9 @@ impl ThreadEventStream {
 }
 
 /// The user's choice when the OS sandbox could not be created for a command
-/// (see [`ToolCallEventStream::authorize_sandbox_fallback`]). Only the
-/// Bubblewrap sandboxes (Linux directly, Windows via WSL) can fail to create a
-/// sandbox, so this is gated to those platforms.
+/// (see [`ToolCallEventStream::authorize_sandbox_fallback`]). Only the Linux
+/// and Windows sandboxes can fail to create a sandbox, so this is gated to
+/// those platforms.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SandboxFallbackDecision {
@@ -9407,80 +9622,6 @@ impl ToolCallEventStream {
         })
     }
 
-    /// Confirm, before running a command whose sandbox will contain a Windows
-    /// drive (DrvFs) path, that the user accepts the weaker integrity
-    /// guarantees. This is a transient gate *in front of* the normal sandbox
-    /// flow — it is never persisted or recorded as a grant; the only way to
-    /// stop it recurring is to disable `warn_ntfs_grants` in settings (offered
-    /// via the banner's gear). Returns `Ok(())` on "Continue" (after which the
-    /// caller proceeds to any escalation prompt) and `Err` on "Abort".
-    pub(crate) fn authorize_windows_fs_warning(&self, cx: &mut App) -> Task<Result<()>> {
-        // If the warning is already disabled, don't prompt.
-        if !AgentSettings::get_global(cx)
-            .sandbox_permissions
-            .warn_ntfs_grants
-        {
-            return Task::ready(Ok(()));
-        }
-
-        let details = acp_thread::SandboxAuthorizationDetails {
-            command: None,
-            network_hosts: Vec::new(),
-            network_all_hosts: false,
-            allow_fs_write_all: false,
-            unsandboxed: false,
-            write_paths: Vec::new(),
-            warn_windows_fs: true,
-            reason: String::new(),
-        };
-        let options = acp_thread::PermissionOptions::Flat(vec![
-            acp_v2::PermissionOption::new(
-                acp_v2::PermissionOptionId::new(acp_thread::SandboxPermission::AllowOnce.as_id()),
-                "Continue",
-                acp_v2::PermissionOptionKind::AllowOnce,
-            ),
-            acp_v2::PermissionOption::new(
-                acp_v2::PermissionOptionId::new(acp_thread::SandboxPermission::Deny.as_id()),
-                "Abort",
-                acp_v2::PermissionOptionKind::RejectOnce,
-            ),
-        ]);
-
-        let stream = self.stream.clone();
-        let tool_call_id = self.tool_call_id.clone();
-        cx.spawn(async move |_cx| {
-            let (response_tx, response_rx) = oneshot::channel();
-            if let Err(error) =
-                stream
-                    .sender
-                    .unbounded_send(Ok(ThreadEvent::ToolCallAuthorization(
-                        ToolCallAuthorization {
-                            tool_call: acp_v2::ToolCallUpdate::new(tool_call_id)
-                                .meta(acp_thread::meta_with_sandbox_authorization(details)),
-                            options,
-                            response: response_tx,
-                            context: None,
-                            kind: acp_thread::AuthorizationKind::PermissionGrant,
-                        },
-                    )))
-            {
-                log::error!("Failed to send Windows-drive sandbox warning: {error}");
-                return Err(anyhow!(
-                    "Failed to send Windows-drive sandbox warning: {error}"
-                ));
-            }
-
-            let outcome = response_rx
-                .await
-                .map_err(|_| anyhow!("authorization channel closed"))?;
-            ensure_tool_call_authorization_not_interrupted(&outcome)?;
-            match acp_thread::SandboxPermission::from_id(outcome.option_id.0.as_ref()) {
-                Some(acp_thread::SandboxPermission::AllowOnce) => Ok(()),
-                _ => Err(anyhow!("Windows-drive write aborted by user")),
-            }
-        })
-    }
-
     fn sandbox_request_covered_by_grants(
         request: &SandboxRequest,
         sandbox_grants: &Rc<RefCell<ThreadSandboxGrants>>,
@@ -9646,9 +9787,9 @@ impl ToolCallEventStream {
     /// so the prompt explains why (`reason`) and lets the user retry, run the
     /// command unsandboxed (once / for this thread / always), or deny it. The
     /// "for this thread" choice is recorded in the in-memory thread grants and
-    /// "always" is persisted as the `allow_unsandboxed` setting. Only the
-    /// Bubblewrap sandboxes (Linux directly, Windows via WSL) can fail to
-    /// create a sandbox, so this is gated to those platforms.
+    /// "always" is persisted as the `allow_unsandboxed` setting. Only the Linux
+    /// and Windows sandboxes can fail to create a sandbox, so this is gated to
+    /// those platforms.
     ///
     /// `retries` is how many times the user has already pressed Retry for this
     /// command; it's shown on the button so repeated presses visibly advance
@@ -9777,10 +9918,84 @@ impl ToolCallEventStream {
         })
     }
 
+    /// Confirm, before running a command whose sandbox will contain a Windows
+    /// drive (DrvFs) path, that the user accepts the weaker integrity
+    /// guarantees. This is a transient gate *in front of* the normal sandbox
+    /// flow — it is never persisted or recorded as a grant; the only way to
+    /// stop it recurring is to disable `warn_ntfs_grants` in settings (offered
+    /// via the banner's gear). Returns `Ok(())` on "Continue" (after which the
+    /// caller proceeds to any escalation prompt) and `Err` on "Abort".
+    pub(crate) fn authorize_windows_fs_warning(&self, cx: &mut App) -> Task<Result<()>> {
+        // If the warning is already disabled, don't prompt.
+        if !AgentSettings::get_global(cx)
+            .sandbox_permissions
+            .warn_ntfs_grants
+        {
+            return Task::ready(Ok(()));
+        }
+
+        let details = acp_thread::SandboxAuthorizationDetails {
+            command: None,
+            network_hosts: Vec::new(),
+            network_all_hosts: false,
+            allow_fs_write_all: false,
+            unsandboxed: false,
+            write_paths: Vec::new(),
+            warn_windows_fs: true,
+            reason: String::new(),
+        };
+        let options = acp_thread::PermissionOptions::Flat(vec![
+            acp_v2::PermissionOption::new(
+                acp_v2::PermissionOptionId::new(acp_thread::SandboxPermission::AllowOnce.as_id()),
+                "Continue",
+                acp_v2::PermissionOptionKind::AllowOnce,
+            ),
+            acp_v2::PermissionOption::new(
+                acp_v2::PermissionOptionId::new(acp_thread::SandboxPermission::Deny.as_id()),
+                "Abort",
+                acp_v2::PermissionOptionKind::RejectOnce,
+            ),
+        ]);
+
+        let stream = self.stream.clone();
+        let tool_call_id = self.tool_call_id.clone();
+        cx.spawn(async move |_cx| {
+            let (response_tx, response_rx) = oneshot::channel();
+            if let Err(error) =
+                stream
+                    .sender
+                    .unbounded_send(Ok(ThreadEvent::ToolCallAuthorization(
+                        ToolCallAuthorization {
+                            tool_call: acp_v2::ToolCallUpdate::new(tool_call_id)
+                                .meta(acp_thread::meta_with_sandbox_authorization(details)),
+                            options,
+                            response: response_tx,
+                            context: None,
+                            kind: acp_thread::AuthorizationKind::PermissionGrant,
+                        },
+                    )))
+            {
+                log::error!("Failed to send Windows-drive sandbox warning: {error}");
+                return Err(anyhow!(
+                    "Failed to send Windows-drive sandbox warning: {error}"
+                ));
+            }
+
+            let outcome = response_rx
+                .await
+                .map_err(|_| anyhow!("authorization channel closed"))?;
+            ensure_tool_call_authorization_not_interrupted(&outcome)?;
+            match acp_thread::SandboxPermission::from_id(outcome.option_id.0.as_ref()) {
+                Some(acp_thread::SandboxPermission::AllowOnce) => Ok(()),
+                _ => Err(anyhow!("Windows-drive write aborted by user")),
+            }
+        })
+    }
+
     /// Persist the `allow_unsandboxed` setting. Going forward this turns
     /// sandboxing off for the model-facing surface: later turns expose the
     /// plain `terminal` tool (with no sandbox prompt section) and commands run
-    /// without an OS sandbox. On Windows, WSL sandbox setup is skipped.
+    /// without an OS sandbox.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn persist_sandbox_unsandboxed_permission(fs: Option<Arc<dyn Fs>>, cx: &AsyncApp) {
         let Some(fs) = fs else {
@@ -10712,6 +10927,7 @@ mod tests {
             tool_use_id: LanguageModelToolUseId::from("fetch-1"),
             tool_name: "fetch".into(),
             is_error: false,
+            loaded_tools: Vec::new(),
             content: vec![LanguageModelToolResultContent::Text(text.into())],
             output: None,
         };
@@ -10794,30 +11010,29 @@ mod tests {
         });
 
         let fs = fs::FakeFs::new(cx.background_executor.clone());
-        let templates = Templates::new();
         let project = Project::test(fs.clone(), [], cx).await;
+        let thread = cx.update(|cx| new_thread_for_test(project, cx));
 
-        cx.update(|cx| {
-            let project_context = cx.new(|_cx| prompt_store::ProjectContext::default());
-            let context_server_store = project.read(cx).context_server_store();
-            let context_server_registry =
-                cx.new(|cx| ContextServerRegistry::new(context_server_store, cx));
+        let (event_tx, _event_rx) = mpsc::unbounded();
+        let event_stream = ThreadEventStream::new(event_tx);
 
-            let thread = cx.new(|cx| {
-                Thread::new(
-                    project,
-                    project_context,
-                    context_server_registry,
-                    templates,
-                    None,
-                    cx,
-                )
-            });
+        (thread, event_stream, fake)
+    }
 
-            let (event_tx, _event_rx) = mpsc::unbounded();
-            let event_stream = ThreadEventStream::new(event_tx);
-
-            (thread, event_stream, fake)
+    fn new_thread_for_test(project: Entity<Project>, cx: &mut App) -> Entity<Thread> {
+        let project_context = cx.new(|_cx| prompt_store::ProjectContext::default());
+        let context_server_store = project.read(cx).context_server_store();
+        let context_server_registry =
+            cx.new(|cx| ContextServerRegistry::new(context_server_store, cx));
+        cx.new(|cx| {
+            Thread::new(
+                project,
+                project_context,
+                context_server_registry,
+                Templates::new(),
+                None,
+                cx,
+            )
         })
     }
 
@@ -11063,6 +11278,7 @@ mod tests {
                 "tool result",
             ))],
             output: Some(json!("raw tool result")),
+            loaded_tools: Vec::new(),
         };
         let messages = [
             user_text_message(ClientUserMessageId::new(), "old task"),
@@ -11403,7 +11619,10 @@ mod tests {
 
                     assert_eq!(thread.compaction_message_target_ix(cx), expected_target);
                     assert_eq!(thread.input_token_capacity(), Some(90_000));
-                    assert_eq!(thread.latest_token_usage().unwrap().max_tokens, 200_000);
+                    assert_eq!(
+                        thread.latest_token_usage().unwrap().max_tokens,
+                        Some(200_000)
+                    );
                 }
             });
         });
@@ -12002,7 +12221,7 @@ mod tests {
                 thread.set_model(model.clone(), cx);
                 thread.set_thinking_enabled(true, cx);
                 thread.set_thinking_effort(Some("high".to_string()), cx);
-                thread.set_speed(Speed::Fast, cx);
+                thread.set_speed(Some(Speed::Fast), cx);
                 assert_eq!(thread.enabled_tools(cx).len(), 1);
                 thread
                     .messages
@@ -12034,7 +12253,7 @@ mod tests {
                 thread.set_model(model.clone(), cx);
                 thread.set_thinking_enabled(true, cx);
                 thread.set_thinking_effort(Some("high".to_string()), cx);
-                thread.set_speed(Speed::Ultrafast, cx);
+                thread.set_speed(Some(Speed::Ultrafast), cx);
             });
         });
 
@@ -12166,7 +12385,7 @@ mod tests {
                 thread.set_model(thread_model.clone(), cx);
                 thread.set_thinking_enabled(true, cx);
                 thread.set_thinking_effort(Some("high".to_string()), cx);
-                thread.set_speed(Speed::Fast, cx);
+                thread.set_speed(Some(Speed::Fast), cx);
                 thread
                     .messages
                     .push(user_text_message(ClientUserMessageId::new(), "old user"));
@@ -13086,6 +13305,7 @@ mod tests {
                         tool_use_id: tool_use_id.clone(),
                         tool_name: "read_file".into(),
                         is_error: false,
+                        loaded_tools: Vec::new(),
                         content: vec![LanguageModelToolResultContent::Text(
                             "pub const RETRY_LIMIT: usize = 7;".into(),
                         )],
@@ -13157,6 +13377,7 @@ mod tests {
             tool_use_id: tool_use_id.clone(),
             tool_name: tool_use.name.clone(),
             is_error: false,
+            loaded_tools: Vec::new(),
             content: vec![content],
             output,
         };
@@ -13922,6 +14143,7 @@ mod tests {
                             LanguageModelToolResultContent::Text("after".into()),
                         ],
                         output: Some(json!("raw output")),
+                        loaded_tools: Vec::new(),
                     },
                 );
                 tool_results.insert(
@@ -13932,6 +14154,7 @@ mod tests {
                         is_error: false,
                         content: vec![LanguageModelToolResultContent::Image(image.clone())],
                         output: Some(json!("raw output")),
+                        loaded_tools: Vec::new(),
                     },
                 );
 
@@ -14093,6 +14316,7 @@ mod tests {
                         tool_use_id: tool_use_id.clone(),
                         tool_name: DeferredReplayTool::NAME.into(),
                         is_error: false,
+                        loaded_tools: Vec::new(),
                         content: vec!["file contents".into()],
                         output: Some(json!("file contents")),
                     },
@@ -14161,6 +14385,7 @@ mod tests {
                 tool_use_id: LanguageModelToolUseId::from("read"),
                 tool_name: tool_name.into(),
                 is_error: false,
+                loaded_tools: Vec::new(),
                 content,
                 output: Some(raw.clone()),
             }
@@ -14366,6 +14591,7 @@ mod tests {
                         tool_use_id,
                         tool_name: ReadFileTool::NAME.into(),
                         is_error: false,
+                        loaded_tools: Vec::new(),
                         content: vec!["fn main() {}".into()],
                         output: None,
                     },
@@ -14399,6 +14625,7 @@ mod tests {
             tool_use_id: LanguageModelToolUseId::from("edit"),
             tool_name: tool_name.into(),
             is_error: false,
+            loaded_tools: Vec::new(),
             content: vec!["Edited root/file.rs successfully".into()],
             output: Some(output),
         };
@@ -14589,10 +14816,12 @@ mod tests {
 
         cx.update(|cx| {
             parent.update(cx, |thread, cx| {
-                thread.set_speed(Speed::Fast, cx);
+                thread.set_speed(Some(Speed::Fast), cx);
                 thread.set_thinking_enabled(true, cx);
                 thread.set_thinking_effort(Some("high".to_string()), cx);
+                assert!(!thread.is_thread_only());
                 thread.set_profile(AgentProfileId("custom-profile".into()), cx);
+                thread.mark_thread_only(cx);
             });
         });
 
@@ -14604,7 +14833,92 @@ mod tests {
             assert!(sub.thinking_enabled());
             assert_eq!(sub.thinking_effort().map(|s| s.as_str()), Some("high"));
             assert_eq!(sub.profile(), &AgentProfileId("custom-profile".into()));
+            assert!(!sub.is_thread_only());
         });
+    }
+
+    #[gpui::test]
+    async fn test_subagents_and_thread_only_threads_save_no_defaults(cx: &mut TestAppContext) {
+        let (parent, _event_stream, _) = setup_thread_for_test(cx).await;
+        let subagents = setup_parent_with_subagents(cx, &parent, 1);
+        let fs = parent.read_with(cx, |thread, cx| thread.project().read(cx).fs().clone());
+        fs.create_dir(paths::settings_file().parent().unwrap())
+            .await
+            .unwrap();
+        fs.write(paths::settings_file(), b"{}").await.unwrap();
+
+        subagents[0].update(cx, |thread, cx| thread.save_default_profile(cx));
+        cx.run_until_parked();
+        assert_eq!(fs.load(paths::settings_file()).await.unwrap(), "{}");
+
+        for (profile, thread_only) in [("ask", false), ("minimal", true)] {
+            parent.update(cx, |thread, cx| {
+                if thread_only {
+                    thread.mark_thread_only(cx);
+                }
+                thread.set_profile(AgentProfileId(profile.into()), cx);
+                thread.save_default_profile(cx);
+            });
+            cx.run_until_parked();
+            let settings: serde_json::Value =
+                serde_json::from_str(&fs.load(paths::settings_file()).await.unwrap()).unwrap();
+            assert_eq!(settings["agent"]["default_profile"], "ask");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_reloaded_thread_keeps_automatic_profile_downgrade_out_of_defaults(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            LanguageModelRegistry::test(cx);
+            project::trusted_worktrees::init(HashMap::default(), cx);
+        });
+        let fs = fs::FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree("/a", json!({})).await;
+        fs.create_dir(paths::settings_file().parent().unwrap())
+            .await
+            .unwrap();
+        fs.write(paths::settings_file(), b"{}").await.unwrap();
+        let project = Project::test_with_worktree_trust(fs.clone(), ["/a".as_ref()], cx).await;
+
+        let thread = cx.update(|cx| new_thread_for_test(project, cx));
+        thread.update(cx, |thread, cx| {
+            assert!(thread.profile_was_downgraded());
+            thread.mark_thread_only(cx);
+        });
+
+        let db_thread = thread.read_with(cx, |thread, cx| thread.to_db(cx)).await;
+        let reloaded = cx.update(|cx| {
+            let thread = thread.read(cx);
+            let project = thread.project.clone();
+            let project_context = thread.project_context.clone();
+            let context_server_registry = thread.context_server_registry.clone();
+            let templates = thread.templates.clone();
+            cx.new(|cx| {
+                Thread::from_db(
+                    acp_v2::SessionId::new("reloaded"),
+                    db_thread,
+                    project,
+                    project_context,
+                    context_server_registry,
+                    templates,
+                    cx,
+                )
+            })
+        });
+        reloaded.update(cx, |thread, cx| {
+            assert!(thread.profile_was_downgraded());
+            thread.save_as_defaults(cx);
+            assert!(!thread.is_thread_only());
+        });
+        cx.run_until_parked();
+        let settings: serde_json::Value =
+            serde_json::from_str(&fs.load(paths::settings_file()).await.unwrap()).unwrap();
+        assert_eq!(settings["agent"]["default_model"]["model"], "fake");
+        assert_eq!(settings["agent"]["default_profile"], json!(null));
     }
 
     #[gpui::test]
@@ -14614,7 +14928,7 @@ mod tests {
 
         cx.update(|cx| {
             parent.update(cx, |thread, cx| {
-                thread.set_speed(Speed::Fast, cx);
+                thread.set_speed(Some(Speed::Fast), cx);
             });
 
             for subagent in &subagents {
@@ -14639,7 +14953,7 @@ mod tests {
         cx.update(|cx| {
             parent.update(cx, |thread, cx| {
                 thread.set_thinking_enabled(true, cx);
-                thread.set_speed(Speed::Fast, cx);
+                thread.set_speed(Some(Speed::Fast), cx);
                 thread.set_thinking_effort(Some("high".to_string()), cx);
             });
         });

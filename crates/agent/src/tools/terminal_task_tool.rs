@@ -379,6 +379,7 @@ impl TerminalTaskRegistry {
                             matches!(reason, Some(StopReason::TimedOut)),
                             user_stopped,
                             TerminalOutputSelection::default(),
+                            Some(COMMAND_OUTPUT_LIMIT),
                         );
                         let content = if matches!(reason, Some(StopReason::Stopped)) {
                             format!("Command stopped by terminal_stop.\n\n{content}")

@@ -729,6 +729,7 @@ mod tests {
             is_error,
             content: Vec::new(),
             output,
+            loaded_tools: Vec::new(),
         };
         AgentMessage {
             content: vec![AgentMessageContent::ToolUse(tool_use)],

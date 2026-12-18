@@ -347,6 +347,7 @@ impl Render for TitleBar {
                             },
                         )
                         .children(self.render_restricted_mode(cx))
+                        .child(self.render_profile_menu(cx))
                         .when(render_project_items, |title_bar| {
                             title_bar
                                 .when(title_bar_settings.show_project_items, |title_bar| {
@@ -809,6 +810,122 @@ impl TitleBar {
                 })
                 .into_any_element(),
         )
+    }
+
+    fn render_profile_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_profile = paths::profile()
+            .unwrap_or(paths::DEFAULT_PROFILE)
+            .to_owned();
+        let registry = paths::ProfilesRegistry::load();
+        let profiles = registry.all_profiles();
+        let current_folder = self.effective_active_worktree(cx).and_then(|worktree| {
+            let worktree = worktree.read(cx);
+            worktree
+                .as_local()
+                .map(|local| local.abs_path().to_path_buf())
+        });
+        let assigned_profile = current_folder
+            .as_deref()
+            .and_then(|folder| registry.profile_for_folder(folder))
+            .map(str::to_owned)
+            .unwrap_or_else(|| paths::DEFAULT_PROFILE.to_owned());
+
+        let trigger = Button::new("profile-menu-trigger", current_profile.clone())
+            .label_size(LabelSize::Small)
+            .color(Color::Muted)
+            .tab_index(0isize)
+            .start_icon(
+                Icon::new(IconName::Person)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .end_icon(
+                Icon::new(IconName::ChevronDown)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            );
+
+        PopoverMenu::new("profile-menu")
+            .trigger(trigger)
+            .menu(move |window, cx| {
+                let current_profile = current_profile.clone();
+                let profiles = profiles.clone();
+                let current_folder = current_folder.clone();
+                let assigned_profile = assigned_profile.clone();
+                ContextMenu::build(window, cx, |menu, _, _cx| {
+                    let mut menu = menu.header("Profile");
+                    for profile in &profiles {
+                        let is_current = *profile == current_profile;
+                        let profile_for_click = profile.clone();
+                        let folder_for_click = current_folder.clone();
+                        menu = menu.custom_entry(
+                            {
+                                let profile = profile.clone();
+                                move |_window, _cx| {
+                                    h_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .justify_between()
+                                        .child(Label::new(profile.clone()))
+                                        .when(is_current, |this| {
+                                            this.child(
+                                                Icon::new(IconName::Check).color(Color::Accent),
+                                            )
+                                        })
+                                        .into_any_element()
+                                }
+                            },
+                            move |_window, _cx| {
+                                if !is_current {
+                                    workspace::open_profile_process(
+                                        &profile_for_click,
+                                        folder_for_click.as_deref(),
+                                    )
+                                    .log_err();
+                                }
+                            },
+                        );
+                    }
+                    menu = menu.separator();
+                    if let Some(folder) = current_folder.clone() {
+                        menu = menu.header("Assign this folder to");
+                        for profile in &profiles {
+                            let profile_for_click = profile.clone();
+                            let is_assigned = *profile == assigned_profile;
+                            let folder_for_click = folder.clone();
+                            menu = menu.custom_entry(
+                                {
+                                    let profile = profile.clone();
+                                    move |_window, _cx| {
+                                        h_flex()
+                                            .w_full()
+                                            .gap_1()
+                                            .justify_between()
+                                            .child(Label::new(profile.clone()))
+                                            .when(is_assigned, |this| {
+                                                this.child(
+                                                    Icon::new(IconName::Check).color(Color::Accent),
+                                                )
+                                            })
+                                            .into_any_element()
+                                    }
+                                },
+                                move |_window, _cx| {
+                                    let mut registry = paths::ProfilesRegistry::load();
+                                    registry
+                                        .assign_folder(&folder_for_click, Some(&profile_for_click));
+                                    registry.save().log_err();
+                                },
+                            );
+                        }
+                        menu = menu.separator();
+                    }
+                    menu.entry("Manage Profiles…", None, |window, cx| {
+                        window.dispatch_action(Box::new(zed_actions::OpenProfilePrompt), cx);
+                    })
+                })
+                .into()
+            })
     }
 
     fn render_project_name(

@@ -4,6 +4,7 @@ pub mod compaction;
 pub mod config_options;
 mod connection;
 pub mod content;
+mod cursors;
 mod diff;
 pub mod elicitation;
 mod mention;
@@ -14,7 +15,11 @@ mod submission;
 mod terminal;
 pub use ::terminal::HeadlessTerminal;
 use action_log::{ActionLog, ActionLogTelemetry};
-use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::schema as acp_v2};
+use agent_client_protocol::{
+    schema::{MaybeUndefined, ProtocolVersion},
+    v1::schema as acp_v1,
+    v2::schema as acp_v2,
+};
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Utc};
@@ -58,7 +63,7 @@ use text::Bias;
 use ui::App;
 use util::markdown::{MarkdownCodeBlock, MarkdownEscaped};
 use util::path_list::PathList;
-use util::{ResultExt, get_default_system_shell_preferring_bash, paths::PathStyle};
+use util::{ResultExt, paths::PathStyle};
 use uuid::Uuid;
 
 pub(crate) enum MetadataUpdate {
@@ -283,7 +288,7 @@ pub struct SandboxFallbackAuthorizationDetails {
     #[serde(default)]
     pub reason: String,
     /// Slug of the sandboxing docs section that best explains how to fix this
-    /// failure (see [`crate::LinuxWslSandboxError::docs_section`]), rendered as a
+    /// failure (see [`crate::SandboxCreationError::docs_section`]), rendered as a
     /// "Learn more" link. `None` when the cause is unknown.
     #[serde(default)]
     pub docs_section: Option<String>,
@@ -395,6 +400,12 @@ pub struct UserMessage {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RewindTarget {
+    Native(ClientUserMessageId),
+    Cursor(acp_v2::CursorId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MessageIdentity {
     /// Legacy IDs delimit adjacent chunks; they do not identify a global upsert target.
     Legacy(Option<acp_v1::MessageId>),
@@ -411,6 +422,11 @@ pub enum MessageKind {
 }
 
 impl UserMessage {
+    pub fn can_edit_content(&self) -> bool {
+        let blocks = self.content.source_blocks();
+        !blocks.is_empty() && blocks.iter().all(content::can_convert_to_v1)
+    }
+
     fn to_markdown(&self, cx: &App) -> String {
         let mut markdown = String::new();
         writeln!(markdown, "## User").unwrap();
@@ -576,6 +592,38 @@ enum MessageLocation {
 }
 
 impl MessageLocation {
+    fn find(
+        entries: &[AgentThreadEntry],
+        kind: MessageKind,
+        matches_id: impl Fn(&MessageIdentity) -> bool,
+    ) -> Option<Self> {
+        entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(entry_index, entry)| match entry {
+                AgentThreadEntry::UserMessage(message)
+                    if kind == MessageKind::User && matches_id(&message.identity) =>
+                {
+                    Some(Self::User { entry_index })
+                }
+                AgentThreadEntry::SessionMessage(message)
+                    if kind == MessageKind::Session && matches_id(&message.identity) =>
+                {
+                    Some(Self::Session { entry_index })
+                }
+                AgentThreadEntry::AssistantMessage(message) => message
+                    .chunks
+                    .iter()
+                    .rposition(|chunk| chunk.kind() == kind && matches_id(chunk.identity()))
+                    .map(|chunk_index| Self::Assistant {
+                        entry_index,
+                        chunk_index,
+                    }),
+                _ => None,
+            })
+    }
+
     fn entry_index(self) -> usize {
         match self {
             Self::User { entry_index }
@@ -1185,7 +1233,11 @@ impl ContextCompaction {
         language_registry: &Arc<LanguageRegistry>,
         cx: &mut App,
     ) {
-        self.status = update.status.into();
+        match update.status {
+            MaybeUndefined::Undefined => {}
+            MaybeUndefined::Null => self.status = ContextCompactionStatus::InProgress,
+            MaybeUndefined::Value(status) => self.status = status.into(),
+        }
         match update.summary {
             MaybeUndefined::Undefined => {}
             MaybeUndefined::Null => self.summary = MessageContent::default(),
@@ -1332,6 +1384,31 @@ impl AgentThreadEntry {
         }
     }
 
+    fn images(&self) -> Vec<&Arc<gpui::Image>> {
+        match self {
+            Self::UserMessage(message) => message.content.images().collect(),
+            Self::AssistantMessage(message) => message
+                .chunks
+                .iter()
+                .flat_map(|chunk| {
+                    let (AssistantMessageChunk::Message { block, .. }
+                    | AssistantMessageChunk::Thought { block, .. }) = chunk;
+                    block.images()
+                })
+                .collect(),
+            Self::SessionMessage(message) => message.content.images().collect(),
+            Self::ToolCall(call) => call
+                .content()
+                .iter()
+                .filter_map(|content| Some(content.image()?.0))
+                .collect(),
+            Self::ContextCompaction(compaction) => compaction.summary.images().collect(),
+            Self::Elicitation(_) | Self::LoopGuardNotice(_) | Self::BackgroundWakeNotice(_) => {
+                Vec::new()
+            }
+        }
+    }
+
     pub fn to_markdown(&self, cx: &App) -> String {
         match self {
             Self::UserMessage(message) => message.to_markdown(cx),
@@ -1454,6 +1531,7 @@ impl From<acp_v2::ToolCallLocation> for ToolCallLocation {
 pub struct ToolCall {
     pub id: acp_v2::ToolCallId,
     pub label: Entity<Markdown>,
+    origin: ToolCallOrigin,
     title: Option<SharedString>,
     pub name: Option<SharedString>,
     pub reported_kind: Option<acp_v2::ToolKind>,
@@ -1540,6 +1618,19 @@ impl PermissionRequest {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolCallOrigin {
+    AcpV1,
+    AcpV2,
+    Native,
+}
+
+impl ToolCallOrigin {
+    fn plain_label(self, title: Option<&SharedString>, kind: &acp_v2::ToolKind) -> bool {
+        self == Self::AcpV2 || title.is_none() || *kind == acp_v2::ToolKind::Execute
+    }
+}
+
 struct ToolCallPatch {
     title: MaybeUndefined<String>,
     name: MaybeUndefined<String>,
@@ -1593,12 +1684,15 @@ impl<'a> ToolTerminalResolver<'a> {
 impl ToolContentPatch {
     fn prepare(
         self,
+        origin: ToolCallOrigin,
         terminals: ToolTerminalResolver<'_>,
         cx: &App,
     ) -> Result<Vec<PreparedToolCallContent>> {
         match self {
             Self::V1(content) => PreparedToolCallContent::prepare(content, terminals, cx),
-            Self::V2(content) => PreparedToolCallContent::prepare_v2(content, terminals, cx),
+            Self::V2(content) => {
+                PreparedToolCallContent::prepare_v2(content, origin, terminals, cx)
+            }
         }
     }
 }
@@ -1741,6 +1835,7 @@ impl ToolCall {
         let mut call = Self::from_patch(
             acp_v2::ToolCallId::new(update.tool_call_id.0),
             ToolCallPatch::legacy(update.fields, update.meta),
+            ToolCallOrigin::AcpV1,
             language_registry,
             ToolTerminalResolver::registered(terminals),
             cx,
@@ -1754,6 +1849,7 @@ impl ToolCall {
     fn from_patch(
         id: acp_v2::ToolCallId,
         patch: ToolCallPatch,
+        origin: ToolCallOrigin,
         language_registry: Arc<LanguageRegistry>,
         terminals: ToolTerminalResolver<'_>,
         cx: &mut App,
@@ -1761,7 +1857,7 @@ impl ToolCall {
         let content = patch
             .content
             .take()
-            .map(|content| content.prepare(terminals, cx))
+            .map(|content| content.prepare(origin, terminals, cx))
             .transpose()?
             .unwrap_or_default()
             .into_iter()
@@ -1799,6 +1895,7 @@ impl ToolCall {
             sandbox_fallback_authorization_details_from_meta(&meta);
         let sandbox_not_applied = sandbox_not_applied_from_meta(&meta);
         let label = Self::new_label(
+            origin,
             title.as_ref().filter(|title| !title.trim().is_empty()),
             tool_name.as_ref(),
             kind.as_ref().unwrap_or(&acp_v2::ToolKind::Other),
@@ -1810,6 +1907,7 @@ impl ToolCall {
         let mut result = Self {
             id,
             label,
+            origin,
             title,
             name,
             reported_kind: kind,
@@ -1914,6 +2012,7 @@ impl ToolCall {
     }
 
     fn label_text(
+        origin: ToolCallOrigin,
         title: Option<&SharedString>,
         tool_name: Option<&SharedString>,
         kind: &acp_v2::ToolKind,
@@ -1925,7 +2024,7 @@ impl ToolCall {
                 .unwrap_or_else(|| "Tool call".into());
         };
 
-        if kind == &acp_v2::ToolKind::Execute {
+        if origin == ToolCallOrigin::AcpV2 || kind == &acp_v2::ToolKind::Execute {
             title.clone()
         } else if kind == &acp_v2::ToolKind::Edit {
             MarkdownEscaped(title).to_string().into()
@@ -1937,27 +2036,17 @@ impl ToolCall {
     }
 
     fn new_label(
+        origin: ToolCallOrigin,
         title: Option<&SharedString>,
         tool_name: Option<&SharedString>,
         kind: &acp_v2::ToolKind,
         language_registry: Arc<LanguageRegistry>,
         cx: &mut App,
     ) -> Entity<Markdown> {
-        let text = Self::label_text(title, tool_name, kind);
-        // Most titles of a long conversation are never on screen. They are
-        // parsed when first laid out, in time for that frame.
+        let text = Self::label_text(origin, title, tool_name, kind);
         cx.new(|cx| {
-            if title.is_none() || kind == &acp_v2::ToolKind::Execute {
-                Markdown::new_deferred_with_options(
-                    text,
-                    None,
-                    None,
-                    MarkdownOptions {
-                        parse_links_only: true,
-                        ..MarkdownOptions::default()
-                    },
-                    cx,
-                )
+            if origin.plain_label(title, kind) {
+                Markdown::new_text(text, cx)
             } else {
                 Markdown::new_deferred_with_options(
                     text,
@@ -2004,10 +2093,9 @@ impl ToolCall {
         let content = match content {
             MaybeUndefined::Undefined => None,
             MaybeUndefined::Null => Some(Vec::new()),
-            MaybeUndefined::Value(content) => Some(content.prepare(terminals, cx)?),
+            MaybeUndefined::Value(content) => Some(content.prepare(self.origin, terminals, cx)?),
         };
-        let was_plain_text =
-            self.effective_title().is_none() || self.kind() == &acp_v2::ToolKind::Execute;
+        let was_plain_text = self.origin.plain_label(self.effective_title(), self.kind());
         let mut label_changed = !title.is_undefined() || !kind.is_undefined();
         if !kind.is_undefined() {
             self.reported_kind = kind.take();
@@ -2084,10 +2172,10 @@ impl ToolCall {
             }
         }
         if label_changed {
-            let is_plain_text =
-                self.effective_title().is_none() || self.kind() == &acp_v2::ToolKind::Execute;
+            let is_plain_text = self.origin.plain_label(self.effective_title(), self.kind());
             if was_plain_text != is_plain_text {
                 self.label = Self::new_label(
+                    self.origin,
                     self.effective_title(),
                     self.tool_name.as_ref(),
                     self.kind(),
@@ -2095,8 +2183,12 @@ impl ToolCall {
                     cx,
                 );
             } else {
-                let text =
-                    Self::label_text(self.effective_title(), self.tool_name.as_ref(), self.kind());
+                let text = Self::label_text(
+                    self.origin,
+                    self.effective_title(),
+                    self.tool_name.as_ref(),
+                    self.kind(),
+                );
                 if self.label.read(cx).source() != &text {
                     self.label.update(cx, |label, cx| label.replace(text, cx));
                 }
@@ -2194,25 +2286,25 @@ impl ToolCall {
         language_registry: &Arc<LanguageRegistry>,
         cx: &mut App,
     ) {
-        // Agents may stream tool text one chunk at a time, like message text, so adjacent
-        // plain text continues the previous block instead of starting a new one.
-        if let PreparedToolCallContent::ContentBlock(acp_v2::Content {
-            content: acp_v2::ContentBlock::Text(text),
-            meta: None,
-            ..
-        }) = &content
-            && let Some(ToolCallContent::ContentBlock { block, meta: None }) =
-                self.structured_content.last_mut()
-            && block.append_plain_text(text, cx)
-        {
-            self.update_raw_output_content(language_registry, cx);
-            return;
+        match (self.structured_content.last_mut(), content) {
+            (
+                Some(ToolCallContent::Text {
+                    markdown,
+                    fragments,
+                }),
+                PreparedToolCallContent::Text(more),
+            ) => {
+                markdown.update(cx, |markdown, cx| {
+                    markdown.append(&ToolCallText::join(&more), cx)
+                });
+                fragments.extend(more);
+            }
+            (_, content) => self.structured_content.push(ToolCallContent::from_prepared(
+                content,
+                language_registry,
+                cx,
+            )),
         }
-        self.structured_content.push(ToolCallContent::from_prepared(
-            content,
-            language_registry,
-            cx,
-        ));
         self.update_raw_output_content(language_registry, cx);
     }
 
@@ -2341,7 +2433,7 @@ impl ToolCall {
 
     pub fn to_markdown(&self, cx: &App) -> String {
         let label = self.label.read(cx).source();
-        let label = if self.effective_title().is_none() {
+        let label = if self.origin == ToolCallOrigin::AcpV2 || self.effective_title().is_none() {
             MarkdownEscaped(label).to_string()
         } else {
             label.to_string()
@@ -2703,6 +2795,10 @@ impl MessageContent {
 
     pub fn markdowns(&self) -> impl Iterator<Item = &Entity<Markdown>> {
         self.blocks().filter_map(|block| block.markdown())
+    }
+
+    fn images(&self) -> impl Iterator<Item = &Arc<gpui::Image>> {
+        self.blocks().filter_map(|block| Some(block.image()?.0))
     }
 
     pub fn visible_content(&self, cx: &App) -> bool {
@@ -3237,23 +3333,6 @@ impl ContentBlock {
     ///
     /// Recreating the entity on every streamed snapshot causes the rendered
     /// element to tear down and rebuild, which flickers badly.
-    /// Appends text without annotations or metadata to a block holding the same kind of text.
-    fn append_plain_text(&mut self, text: &acp_v2::TextContent, cx: &mut App) -> bool {
-        let is_plain =
-            |text: &acp_v2::TextContent| text.annotations.is_none() && text.meta.is_none();
-        let (RenderBlock::Markdown { markdown }, Some(acp_v2::ContentBlock::Text(source))) =
-            (&self.render, &mut self.source)
-        else {
-            return false;
-        };
-        if !is_plain(text) || !is_plain(source) {
-            return false;
-        }
-        source.text.push_str(&text.text);
-        markdown.update(cx, |markdown, cx| markdown.append(&text.text, cx));
-        true
-    }
-
     pub fn update_text_in_place(&mut self, block: &acp_v2::ContentBlock, cx: &mut App) -> bool {
         let RenderBlock::Markdown { markdown } = &self.render else {
             return false;
@@ -3292,22 +3371,12 @@ impl ContentBlock {
             .decode(data.as_bytes())
             .ok()?;
         let format = gpui::ImageFormat::from_mime_type(mime_type)?;
-        let dimensions = Self::image_dimensions(&bytes, format);
+        let dimensions = Self::image_dimensions(&bytes, &format);
         Some((Arc::new(gpui::Image::from_bytes(format, bytes)), dimensions))
     }
 
-    fn image_dimensions(bytes: &[u8], format: gpui::ImageFormat) -> Option<gpui::Size<u32>> {
-        let format = match format {
-            gpui::ImageFormat::Png => image::ImageFormat::Png,
-            gpui::ImageFormat::Jpeg => image::ImageFormat::Jpeg,
-            gpui::ImageFormat::Webp => image::ImageFormat::WebP,
-            gpui::ImageFormat::Gif => image::ImageFormat::Gif,
-            gpui::ImageFormat::Svg => return None,
-            gpui::ImageFormat::Bmp => image::ImageFormat::Bmp,
-            gpui::ImageFormat::Tiff => image::ImageFormat::Tiff,
-            gpui::ImageFormat::Ico => image::ImageFormat::Ico,
-            gpui::ImageFormat::Pnm => image::ImageFormat::Pnm,
-        };
+    fn image_dimensions(bytes: &[u8], format: &gpui::ImageFormat) -> Option<gpui::Size<u32>> {
+        let format = language_model::raster_image_format(format)?;
 
         image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
             .into_dimensions()
@@ -3633,6 +3702,12 @@ fn text_resource_render_mode(mime_type: Option<&str>) -> TextResourceRenderMode 
 
 #[derive(Debug)]
 pub enum ToolCallContent {
+    /// Adjacent ACP text items form a single Markdown document, but each item's
+    /// annotations and metadata still belong to that item.
+    Text {
+        fragments: Vec<ToolCallText>,
+        markdown: Entity<Markdown>,
+    },
     ContentBlock {
         block: ContentBlock,
         meta: Option<acp_v2::Meta>,
@@ -3657,7 +3732,23 @@ pub enum ToolCallContent {
     },
 }
 
+#[derive(Debug)]
+pub struct ToolCallText {
+    pub content: acp_v2::TextContent,
+    pub meta: Option<acp_v2::Meta>,
+}
+
+impl ToolCallText {
+    fn join(fragments: &[Self]) -> String {
+        fragments
+            .iter()
+            .map(|fragment| fragment.content.text.as_str())
+            .collect()
+    }
+}
+
 enum PreparedToolCallContent {
+    Text(Vec<ToolCallText>),
     ContentBlock(acp_v2::Content),
     LegacyDiff(acp_v1::Diff),
     Terminal {
@@ -3704,23 +3795,41 @@ impl PreparedToolCallContent {
 
     fn prepare_v2(
         content: Vec<acp_v2::ToolCallContent>,
+        origin: ToolCallOrigin,
         terminals: ToolTerminalResolver<'_>,
         cx: &App,
     ) -> Result<Vec<Self>> {
-        content
-            .into_iter()
-            .map(|content| Self::from_v2(content, terminals, cx))
-            .collect()
+        let mut prepared = Vec::new();
+        for item in content {
+            match (
+                prepared.last_mut(),
+                Self::from_v2(item, origin, terminals, cx)?,
+            ) {
+                (Some(Self::Text(fragments)), Self::Text(more)) => fragments.extend(more),
+                (_, item) => prepared.push(item),
+            }
+        }
+        Ok(prepared)
     }
 
     fn from_v2(
         content: acp_v2::ToolCallContent,
+        origin: ToolCallOrigin,
         terminals: ToolTerminalResolver<'_>,
         cx: &App,
     ) -> Result<Self> {
         match content {
-            acp_v2::ToolCallContent::Content(content) => Ok(Self::ContentBlock(*content)),
-            acp_v2::ToolCallContent::Diff(diff) => Ok(Self::DiffPatch(diff)),
+            acp_v2::ToolCallContent::Content(content) => Ok(match *content {
+                acp_v2::Content {
+                    content: acp_v2::ContentBlock::Text(content),
+                    meta,
+                    ..
+                } if origin == ToolCallOrigin::AcpV2 => {
+                    Self::Text(vec![ToolCallText { content, meta }])
+                }
+                content => Self::ContentBlock(content),
+            }),
+            acp_v2::ToolCallContent::Diff(diff) => Ok(Self::DiffPatch(*diff)),
             acp_v2::ToolCallContent::Terminal(terminal) => Ok(Self::Terminal {
                 terminal: terminals.resolve(&terminal.terminal_id, cx)?,
                 meta: terminal.meta,
@@ -3753,6 +3862,14 @@ impl ToolCallContent {
         cx: &mut App,
     ) -> Self {
         match content {
+            PreparedToolCallContent::Text(fragments) => Self::Text {
+                markdown: ContentBlock::create_markdown(
+                    ToolCallText::join(&fragments),
+                    language_registry,
+                    cx,
+                ),
+                fragments,
+            },
             PreparedToolCallContent::ContentBlock(content) => Self::ContentBlock {
                 block: ContentBlock::new_tool_content(content.content, language_registry, cx),
                 meta: content.meta,
@@ -3796,6 +3913,16 @@ impl ToolCallContent {
         cx: &mut App,
     ) {
         match (&mut *self, new) {
+            (
+                Self::Text {
+                    fragments,
+                    markdown,
+                },
+                PreparedToolCallContent::Text(new),
+            ) => {
+                update_markdown_in_place(markdown, &ToolCallText::join(&new), cx);
+                *fragments = new;
+            }
             (
                 Self::ContentBlock { block, meta },
                 PreparedToolCallContent::ContentBlock(content),
@@ -3848,6 +3975,7 @@ impl ToolCallContent {
 
     pub fn to_markdown(&self, cx: &App) -> String {
         match self {
+            Self::Text { markdown, .. } => markdown.read(cx).source().to_string(),
             Self::ContentBlock { block, .. } => block.to_markdown(cx).to_owned(),
             Self::Diff(diff) | Self::LegacyDiff { diff, .. } => diff.read(cx).to_markdown(cx),
             Self::Terminal { terminal, .. } => terminal.read(cx).to_markdown(cx),
@@ -3863,6 +3991,7 @@ impl ToolCallContent {
 
     pub fn markdown(&self) -> Option<&Entity<Markdown>> {
         match self {
+            Self::Text { markdown, .. } => Some(markdown),
             Self::ContentBlock { block, .. } => block.markdown(),
             Self::DiffPatch { render, .. } => render.fallback.as_ref(),
             Self::Other { markdown, .. } => Some(markdown),
@@ -3870,6 +3999,14 @@ impl ToolCallContent {
             | Self::LegacyDiff { .. }
             | Self::Terminal { .. }
             | Self::SessionReference(_) => None,
+        }
+    }
+
+    pub fn text_content<'a>(&'a self, cx: &'a App) -> Option<&'a str> {
+        match self {
+            Self::Text { markdown, .. } => Some(markdown.read(cx).source()),
+            Self::ContentBlock { block, .. } => block.text_content(cx),
+            _ => None,
         }
     }
 
@@ -4127,8 +4264,8 @@ fn plan_entry_from_v1(entry: acp_v1::PlanEntry) -> Result<acp_v2::PlanEntry> {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
-    pub max_tokens: u64,
-    pub used_tokens: u64,
+    pub max_tokens: Option<u64>,
+    pub used_tokens: Option<u64>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub max_output_tokens: Option<u64>,
@@ -4145,6 +4282,13 @@ pub const TOKEN_USAGE_WARNING_THRESHOLD: f32 = 0.8;
 
 impl TokenUsage {
     pub fn ratio(&self) -> TokenUsageRatio {
+        let Some((used, max)) = self
+            .used_tokens
+            .zip(self.max_tokens)
+            .filter(|(_, max)| *max > 0)
+        else {
+            return TokenUsageRatio::Normal;
+        };
         #[cfg(debug_assertions)]
         let warning_threshold: f32 = std::env::var("ZED_THREAD_WARNING_THRESHOLD")
             .unwrap_or(TOKEN_USAGE_WARNING_THRESHOLD.to_string())
@@ -4153,13 +4297,9 @@ impl TokenUsage {
         #[cfg(not(debug_assertions))]
         let warning_threshold: f32 = TOKEN_USAGE_WARNING_THRESHOLD;
 
-        // When the maximum is unknown because there is no selected model,
-        // avoid showing the token limit warning.
-        if self.max_tokens == 0 {
-            TokenUsageRatio::Normal
-        } else if self.used_tokens >= self.max_tokens {
+        if used >= max {
             TokenUsageRatio::Exceeded
-        } else if self.used_tokens as f32 / self.max_tokens as f32 >= warning_threshold {
+        } else if used as f32 / max as f32 >= warning_threshold {
             TokenUsageRatio::Warning
         } else {
             TokenUsageRatio::Normal
@@ -4232,6 +4372,8 @@ pub struct AcpThread {
     subagent_association: Option<subagents::SubagentAssociation>,
     provisional_title: Option<SharedString>,
     entries: Vec<AgentThreadEntry>,
+    cursors: cursors::SessionCursors,
+    last_rewind: Option<acp_v2::CursorId>,
     // Notices stay with the live session, but never enter conversation history or exports.
     notices: Vec<(usize, acp_v2::Notice)>,
     next_notice_id: usize,
@@ -4255,6 +4397,7 @@ pub struct AcpThread {
     subagent_outcomes: Vec<(usize, acp_v2::StateUpdate)>,
     reported_usage: Option<ReportedTokenUsage>,
     token_usage: Option<TokenUsage>,
+    usage_meta: Option<acp_v2::Meta>,
     cost: Option<SessionCost>,
     prompt_capabilities: acp_v2::PromptCapabilities,
     available_commands: Vec<acp_v2::AvailableCommand>,
@@ -4275,6 +4418,11 @@ pub struct AcpThread {
     /// reveal text gradually without changing the authoritative message.
     streaming_text_buffer: Option<StreamingTextBuffer>,
     idle_sleep_prevention: IdleSleepPrevention,
+    /// One GPUI asset claim per image ID that has entered `entries`. Replaced images keep
+    /// their claim until truncation or release.
+    image_claims: HashMap<u64, Arc<gpui::Image>>,
+    /// Number of leading entries whose images `NewEntry` has claimed.
+    claimed_entry_count: usize,
 }
 
 enum IdleSleepPrevention {
@@ -4542,14 +4690,20 @@ impl AcpThread {
                     }
                     this.update_idle_sleep_prevention(cx);
                 }
+                AcpThreadEvent::NewEntry => {
+                    // One update can push several entries before this handler runs.
+                    for ix in this.claimed_entry_count..this.entries.len() {
+                        this.claim_images(ix, cx);
+                    }
+                    this.claimed_entry_count = this.entries.len();
+                }
+                AcpThreadEvent::EntryUpdated(ix) => this.claim_images(*ix, cx),
                 AcpThreadEvent::PromptUpdated
                 | AcpThreadEvent::ActivityConfirmedIdle
                 | AcpThreadEvent::SubmissionUpdated(_)
-                | AcpThreadEvent::NewEntry
                 | AcpThreadEvent::TitleUpdated
                 | AcpThreadEvent::NoticesUpdated
                 | AcpThreadEvent::TokenUsageUpdated(_)
-                | AcpThreadEvent::EntryUpdated(_)
                 | AcpThreadEvent::Retry(_)
                 | AcpThreadEvent::SubagentSpawned(_)
                 | AcpThreadEvent::SubagentAssociationUpdated
@@ -4564,6 +4718,12 @@ impl AcpThread {
                 | AcpThreadEvent::ConfigOptionsUpdated(_)
                 | AcpThreadEvent::WorkingDirectoriesUpdated => {}
             });
+        cx.on_release(|this, cx| {
+            for (_, image) in this.image_claims.drain() {
+                image.release_asset(cx);
+            }
+        })
+        .detach();
 
         let receipt_submissions = connection.receipt_submissions(&session_id, cx);
         Self {
@@ -4579,6 +4739,8 @@ impl AcpThread {
             action_log,
             shared_buffers: Default::default(),
             entries: Default::default(),
+            cursors: Default::default(),
+            last_rewind: None,
             notices: Vec::new(),
             next_notice_id: 0,
             elicitations: ElicitationStore::default(),
@@ -4603,6 +4765,7 @@ impl AcpThread {
             reported_usage: None,
             connection,
             token_usage: None,
+            usage_meta: None,
             cost: None,
             prompt_capabilities,
             available_commands: Vec::new(),
@@ -4621,6 +4784,8 @@ impl AcpThread {
             ui_scroll_position: None,
             streaming_text_buffer: None,
             idle_sleep_prevention: IdleSleepPrevention::Inactive,
+            image_claims: HashMap::default(),
+            claimed_entry_count: 0,
         }
     }
 
@@ -4659,7 +4824,7 @@ impl AcpThread {
         Ok(())
     }
 
-    /// Discards child state and cancel grants after a v1 load or a failed v2 resume.
+    /// Discards child state and cancel grants after a failed resume.
     /// Titles and transcripts stay.
     pub fn invalidate_replayed_subagent_state(&mut self, cx: &mut Context<Self>) {
         for subagent in self.subagents.values() {
@@ -4774,6 +4939,23 @@ impl AcpThread {
         footprint
     }
 
+    pub fn apply_cursor_update(&mut self, update: acp_v2::CursorUpdate, cx: &mut Context<Self>) {
+        if let Some(index) = self.cursors.apply(update, &self.entries)
+            && matches!(
+                self.entries.get(index),
+                Some(AgentThreadEntry::UserMessage(_))
+            )
+        {
+            cx.emit(AcpThreadEvent::EntryUpdated(index));
+        }
+    }
+
+    /// The cursor to send with `session/fork` to fork at the end of this thread, if the
+    /// agent announced one.
+    pub fn fork_cursor_at_end(&self) -> Option<acp_v2::CursorId> {
+        self.cursors.fork_cursor_at_end(&self.entries)
+    }
+
     pub fn notices(&self) -> &[(usize, acp_v2::Notice)] {
         &self.notices
     }
@@ -4860,9 +5042,28 @@ impl AcpThread {
         self.connection.truncate(self.session_id(), cx).is_some()
     }
 
-    /// Gates editing user messages and rewinding the thread to them.
+    /// Whether a native session can truncate at a client-assigned message ID.
     pub fn can_rewind_to(&self, client_id: Option<&ClientUserMessageId>, cx: &App) -> bool {
         client_id.is_some() && self.parent_session_id.is_none() && self.supports_truncate(cx)
+    }
+
+    pub fn edit_target(&self, index: usize, cx: &App) -> Option<RewindTarget> {
+        let message = self.entries.get(index)?.user_message()?;
+        if !message.can_edit_content() {
+            return None;
+        }
+        if self.can_rewind_to(message.client_id.as_ref(), cx) {
+            return message.client_id.clone().map(RewindTarget::Native);
+        }
+        if self.parent_session_id.is_some()
+            || self.connection.protocol_version() != Some(ProtocolVersion::V2)
+            || !cx.has_flag::<AcpBetaFeatureFlag>()
+        {
+            return None;
+        }
+        self.cursors
+            .rewind_cursor_before(index, &self.entries)
+            .map(RewindTarget::Cursor)
     }
 
     pub fn work_dirs(&self) -> Option<&PathList> {
@@ -4987,6 +5188,21 @@ impl AcpThread {
         self.subagent_outcomes
             .iter()
             .find(|(entry_count, _)| *entry_count > entry_ix)
+            .map(|(_, state)| state)
+    }
+
+    /// The last idle state this subagent reported for the run covering entries `start..=end`:
+    /// after the entry at `start` arrived and before any entry after `end`. A retry reports
+    /// again within the same run, so its outcome replaces the one it retried.
+    pub fn subagent_outcome_between(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Option<&acp_v2::StateUpdate> {
+        self.subagent_outcomes
+            .iter()
+            .rev()
+            .find(|(entry_count, _)| *entry_count > start && *entry_count <= end + 1)
             .map(|(_, state)| state)
     }
 
@@ -5142,11 +5358,22 @@ impl AcpThread {
         }
     }
 
+    pub fn save_failed_prompt(
+        &mut self,
+        content: Vec<acp_v2::ContentBlock>,
+        error: &anyhow::Error,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.register_submission(content.into(), cx);
+        self.submissions
+            .settle(id, SubmissionState::Failed(format!("{error:#}").into()));
+    }
+
     /// Ends receipt and cancellation observations without declaring remote execution stopped.
     pub fn handle_connection_lost(&mut self, cx: &mut Context<Self>) {
         let was_observable = self.activity.ensure_observable().is_ok();
         self.activity.close_observation();
-        self.clear_live_subagent_state(cx);
+        self.invalidate_live_state(cx);
         let changed = self.submissions.disconnect();
         if !changed.is_empty() {
             for id in changed {
@@ -5197,7 +5424,7 @@ impl AcpThread {
     pub fn handle_session_closed(&mut self, cx: &mut Context<Self>) {
         // Close confirms stopping without inventing an Idle snapshot or ending receipts.
         self.activity.finish_close();
-        self.clear_live_subagent_state(cx);
+        self.invalidate_live_state(cx);
         self.cancel_generic_permission_requests(cx);
         self.cancel_outstanding_elicitations(cx);
         for subagent in self.subagents.values() {
@@ -5206,16 +5433,16 @@ impl AcpThread {
         cx.notify();
     }
 
-    fn clear_live_subagent_state(&mut self, cx: &mut Context<Self>) {
+    fn invalidate_live_state(&mut self, cx: &mut Context<Self>) {
         if matches!(
             self.submissions.transport(),
             SubmissionTransport::AgentOwned
         ) && let Some(association) = &mut self.subagent_association
         {
             association.can_cancel = false;
-            if self.foreground_activity().is_active() {
-                self.clear_session_state(cx).log_err();
-            }
+        }
+        if self.uses_reported_activity() && self.foreground_activity().is_active() {
+            self.clear_session_state(cx).log_err();
         }
     }
 
@@ -5389,9 +5616,11 @@ impl AcpThread {
         self.received_session_state = true;
         if self.subagent_association.is_some() && matches!(state, acp_v2::StateUpdate::Idle(_)) {
             let entry_count = self.entries.len();
-            // An idle report with no entries since the previous one restates that outcome.
+            // Background updates can add entries between two snapshots of the same idle interval.
             match self.subagent_outcomes.last_mut() {
-                Some((last_entry_count, last_state)) if *last_entry_count == entry_count => {
+                Some((last_entry_count, last_state))
+                    if previous == ForegroundActivity::Idle || *last_entry_count == entry_count =>
+                {
                     *last_state = state.clone();
                 }
                 _ => self.subagent_outcomes.push((entry_count, state.clone())),
@@ -5674,15 +5903,18 @@ impl AcpThread {
                 config_options::from_v1(config_options).map_err(acp_v1::Error::from)?,
             )),
             acp_v1::SessionUpdate::UsageUpdate(update) => {
+                // v1 metadata describes this report, not a patch to the previous one.
+                self.usage_meta = update.meta;
                 self.update_usage(
-                    acp_v2::UsageUpdate::new(update.used, update.size)
+                    acp_v2::UsageUpdate::new()
+                        .used(update.used)
+                        .size(update.size)
                         // v1 has no way to clear the cost, so a missing cost leaves it unchanged.
                         .cost(update.cost.map_or(MaybeUndefined::Undefined, |cost| {
                             MaybeUndefined::Value(
                                 acp_v2::Cost::new(cost.amount, cost.currency).meta(cost.meta),
                             )
-                        }))
-                        .meta(update.meta),
+                        })),
                     cx,
                 );
             }
@@ -5736,6 +5968,13 @@ impl AcpThread {
                     cx,
                 )
                 .map_err(acp_v1::Error::from)?;
+            }
+            acp_v1::SessionUpdate::CursorUpdate(update) => {
+                // The session cursors RFD gives `cursor_update` the same wire shape in v1 and v2.
+                self.cursors.apply(
+                    serde_json::from_value(serde_json::to_value(update)?)?,
+                    &self.entries,
+                );
             }
             _ => {}
         }
@@ -6063,33 +6302,8 @@ impl AcpThread {
         // Scan the authoritative records so rewind and refusal need no secondary
         // index maintenance. Most chunks target the last record.
         let identity = MessageIdentity::Keyed(id);
-        for (entry_index, entry) in self.entries.iter().enumerate().rev() {
-            let found = match entry {
-                AgentThreadEntry::UserMessage(message)
-                    if kind == MessageKind::User && message.identity == identity =>
-                {
-                    Some(MessageLocation::User { entry_index })
-                }
-                AgentThreadEntry::SessionMessage(message)
-                    if kind == MessageKind::Session && message.identity == identity =>
-                {
-                    Some(MessageLocation::Session { entry_index })
-                }
-                AgentThreadEntry::AssistantMessage(message) => message
-                    .chunks
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, chunk)| chunk.kind() == kind && chunk.identity() == &identity)
-                    .map(|(chunk_index, _)| MessageLocation::Assistant {
-                        entry_index,
-                        chunk_index,
-                    }),
-                _ => None,
-            };
-            if let Some(location) = found {
-                return Ok(location);
-            }
+        if let Some(location) = MessageLocation::find(&self.entries, kind, |key| *key == identity) {
+            return Ok(location);
         }
 
         self.flush_streaming_text(cx);
@@ -6541,6 +6755,18 @@ impl AcpThread {
         })
     }
 
+    fn claim_images(&mut self, ix: usize, cx: &mut App) {
+        let Some(entry) = self.entries.get(ix) else {
+            return;
+        };
+        for image in entry.images() {
+            self.image_claims.entry(image.id()).or_insert_with(|| {
+                image.claim_asset(cx);
+                image.clone()
+            });
+        }
+    }
+
     fn push_entry(&mut self, entry: AgentThreadEntry, cx: &mut Context<Self>) {
         self.flush_streaming_text(cx);
         self.entries.push(entry);
@@ -6549,6 +6775,7 @@ impl AcpThread {
     }
 
     fn truncate_entries(&mut self, index: usize, cx: &mut Context<Self>) {
+        let removed = index..self.entries.len();
         let removed_requests = self
             .entries
             .iter()
@@ -6559,11 +6786,25 @@ impl AcpThread {
             })
             .collect::<Vec<_>>();
         self.entries.truncate(index);
+        self.cursors.truncate(&self.entries);
+        self.claimed_entry_count = self.claimed_entry_count.min(index);
+        let images = self
+            .entries
+            .iter()
+            .flat_map(AgentThreadEntry::images)
+            .map(|image| image.id())
+            .collect::<HashSet<_>>();
+        for (_, image) in self.image_claims.extract_if(|id, _| !images.contains(id)) {
+            image.release_asset(cx);
+        }
         for id in removed_requests {
             self.resolve_permission_request(id, RequestPermissionOutcome::Cancelled, cx);
         }
         // Unanchored prompts cannot remain valid across a transcript rollback.
         self.cancel_generic_permission_requests(cx);
+        if !removed.is_empty() {
+            cx.emit(AcpThreadEvent::EntriesRemoved(removed));
+        }
     }
 
     pub fn push_context_compaction(
@@ -6637,7 +6878,7 @@ impl AcpThread {
 
         let mut compaction = ContextCompaction {
             id,
-            status: update.status.clone().into(),
+            status: ContextCompactionStatus::InProgress,
             error: None,
             summary: MessageContent::default(),
             meta: None,
@@ -6733,17 +6974,29 @@ impl AcpThread {
         }
     }
 
-    pub fn can_set_title(&mut self, cx: &mut Context<Self>) -> bool {
-        self.connection.set_title(self.session_id(), cx).is_some()
-    }
-
     pub fn set_title(&mut self, title: SharedString, cx: &mut Context<Self>) -> Task<Result<()>> {
         let had_provisional = self.provisional_title.take().is_some();
         if self.session_info.title.as_ref() != Some(&title) {
             self.session_info.title = Some(title.clone());
             cx.emit(AcpThreadEvent::TitleUpdated);
-            if let Some(set_title) = self.connection.set_title(self.session_id(), cx) {
-                return set_title.run(title, cx);
+            if let Some(request) = self
+                .connection
+                .set_title(self.session_id(), title.clone(), cx)
+            {
+                return cx.spawn(async move |thread, cx| {
+                    let stored = request.await?;
+                    if stored != title {
+                        thread.update(cx, |thread, cx| {
+                            if thread.session_info.title.as_ref() == Some(&title) {
+                                thread.update_session_info(
+                                    acp_v2::SessionInfoUpdate::new().title(stored.to_string()),
+                                    cx,
+                                );
+                            }
+                        })?;
+                    }
+                    Ok(())
+                });
             }
         } else if had_provisional {
             cx.emit(AcpThreadEvent::TitleUpdated);
@@ -6784,6 +7037,7 @@ impl AcpThread {
     pub fn update_token_usage(&mut self, usage: Option<TokenUsage>, cx: &mut Context<Self>) {
         if usage.is_none() {
             self.cost = None;
+            self.usage_meta = None;
         }
         let output = usage
             .as_ref()
@@ -6798,20 +7052,20 @@ impl AcpThread {
     }
 
     pub fn update_usage(&mut self, update: acp_v2::UsageUpdate, cx: &mut Context<Self>) {
-        let usage = self.token_usage.get_or_insert_with(Default::default);
-        usage.max_tokens = update.size;
-        usage.used_tokens = update.used;
-        match update.cost {
-            MaybeUndefined::Undefined => {}
-            MaybeUndefined::Null => self.cost = None,
-            MaybeUndefined::Value(cost) => {
-                self.cost = Some(SessionCost {
-                    amount: cost.amount,
-                    currency: cost.currency.into(),
-                    meta: cost.meta,
-                });
-            }
+        MetadataUpdate::V2(update.meta).apply(&mut self.usage_meta);
+        if self.token_usage.is_some() || update.used.is_value() || update.size.is_value() {
+            let usage = self.token_usage.get_or_insert_default();
+            update.used.update_to(&mut usage.used_tokens);
+            update.size.update_to(&mut usage.max_tokens);
         }
+        update
+            .cost
+            .map_value(|cost| SessionCost {
+                amount: cost.amount,
+                currency: cost.currency.into(),
+                meta: cost.meta,
+            })
+            .update_to(&mut self.cost);
         cx.emit(AcpThreadEvent::TokenUsageUpdated(
             OutputTokensUpdate::Unchanged,
         ));
@@ -7018,6 +7272,7 @@ impl AcpThread {
             let mut call = ToolCall::from_patch(
                 id.clone(),
                 patch,
+                ToolCallOrigin::AcpV1,
                 language_registry,
                 ToolTerminalResolver::registered(&self.terminals),
                 cx,
@@ -7045,7 +7300,7 @@ impl AcpThread {
         }
         let id = update.tool_call_id.clone();
         let patch = ToolCallPatch::protocol(update);
-        self.upsert_tool_call_patch(id, patch, false, cx)
+        self.upsert_tool_call_patch(id, patch, ToolCallOrigin::AcpV2, cx)
     }
 
     /// In-process updates may reference registered client-managed terminals, but
@@ -7057,14 +7312,14 @@ impl AcpThread {
     ) -> Result<()> {
         let id = update.tool_call_id.clone();
         let patch = ToolCallPatch::protocol(update);
-        self.upsert_tool_call_patch(id, patch, true, cx)
+        self.upsert_tool_call_patch(id, patch, ToolCallOrigin::Native, cx)
     }
 
     fn upsert_tool_call_patch(
         &mut self,
         id: acp_v2::ToolCallId,
         patch: ToolCallPatch,
-        client_managed_terminals_only: bool,
+        origin: ToolCallOrigin,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let locations_changed = !patch.locations.is_undefined();
@@ -7074,7 +7329,7 @@ impl AcpThread {
         let languages = self.project.read(cx).languages().clone();
         let terminals = ToolTerminalResolver {
             terminals: &self.terminals,
-            client_managed_only: client_managed_terminals_only,
+            client_managed_only: origin == ToolCallOrigin::Native,
         };
         if let Some(index) = self.index_for_tool_call(&id) {
             cx.notify();
@@ -7090,7 +7345,7 @@ impl AcpThread {
             cx.emit(AcpThreadEvent::EntryUpdated(index));
             result?;
         } else {
-            let call = ToolCall::from_patch(id.clone(), patch, languages, terminals, cx)?;
+            let call = ToolCall::from_patch(id.clone(), patch, origin, languages, terminals, cx)?;
             self.push_entry(AgentThreadEntry::ToolCall(call), cx);
         }
         if locations_changed {
@@ -7114,6 +7369,7 @@ impl AcpThread {
         self.ensure_tool_content_terminal(&content, cx);
         let content = PreparedToolCallContent::from_v2(
             content,
+            ToolCallOrigin::AcpV2,
             ToolTerminalResolver::registered(&self.terminals),
             cx,
         )?;
@@ -7127,6 +7383,7 @@ impl AcpThread {
             let mut call = ToolCall::from_patch(
                 id.clone(),
                 ToolCallPatch::protocol(acp_v2::ToolCallUpdate::new(id)),
+                ToolCallOrigin::AcpV2,
                 language_registry.clone(),
                 ToolTerminalResolver::registered(&self.terminals),
                 cx,
@@ -8689,8 +8946,15 @@ impl AcpThread {
                     .context("Agent connection lost before cancellation was confirmed")
             }));
         }
+        // A v1 parent can act on a child's results after its own prompt response. An
+        // explicit stop still names the parent; starting a new prompt is not such a stop.
         if self.running_turn.is_some() {
             self.cancel_connection_turn(&permission_outcome, cx)?;
+        } else if matches!(permission_outcome, RequestPermissionOutcome::Cancelled)
+            && self.connection.announces_subagents()
+            && !self.subagents.is_empty()
+        {
+            self.connection.cancel(self.session_id(), cx)?;
         }
         self.cancel_outstanding_elicitations(cx);
 
@@ -8779,11 +9043,7 @@ impl AcpThread {
                                 && (call.raw_output.is_some() || call.details_deferred()))
                         });
                     if !has_completed_tool_output {
-                        let range = user_message_index..self.entries.len();
-                        if range.start < range.end {
-                            self.truncate_entries(user_message_index, cx);
-                            cx.emit(AcpThreadEvent::EntriesRemoved(range));
-                        }
+                        self.truncate_entries(user_message_index, cx);
                     }
                 }
             }
@@ -8892,8 +9152,111 @@ impl AcpThread {
         }
     }
 
-    /// Rewinds this thread to before the entry at `index`, removing it and all
-    /// subsequent entries while rejecting any action_log changes made from that point.
+    pub fn rewind_to_cursor(
+        &mut self,
+        index: usize,
+        cursor_id: acp_v2::CursorId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        if self.edit_target(index, cx) != Some(RewindTarget::Cursor(cursor_id.clone())) {
+            return Task::ready(Err(anyhow!("This message can no longer be edited")));
+        }
+
+        self.last_rewind = None;
+        let response = self
+            .connection
+            .rewind_session(self.session_id(), cursor_id.clone(), cx);
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    if error
+                        .downcast_ref::<agent_client_protocol::Error>()
+                        .is_some_and(|error| {
+                            error.code == agent_client_protocol::ErrorCode::INVALID_PARAMS
+                        })
+                    {
+                        this.apply_cursor_update(
+                            acp_v2::CursorUpdate::new(cursor_id).capabilities(MaybeUndefined::Null),
+                            cx,
+                        );
+                    }
+                    return Err(error);
+                }
+                // Only the update changes history. A response alone isn't enough to
+                // safely send a replacement prompt.
+                anyhow::ensure!(
+                    this.last_rewind.as_ref() == Some(&cursor_id),
+                    "The agent did not confirm the requested rewind"
+                );
+                Ok(())
+            })?
+        })
+    }
+
+    pub fn apply_session_rewound(
+        &mut self,
+        cursor_id: acp_v2::CursorId,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let Some((mut index, chunk_index)) = self.cursors.take_rewind(&cursor_id, &self.entries)
+        else {
+            self.push_notice(
+                acp_v2::Notice::new(
+                    acp_v2::NoticeSeverity::Warning,
+                    "The agent rewound to an unknown position",
+                )
+                .description("This conversation may still show messages the agent removed."),
+                cx,
+            );
+            anyhow::bail!("Cannot rewind to unknown cursor {cursor_id}");
+        };
+        self.flush_streaming_text(cx);
+        if chunk_index > 0
+            && let Some(AgentThreadEntry::AssistantMessage(message)) = self.entries.get_mut(index)
+        {
+            message.chunks.truncate(chunk_index);
+            cx.emit(AcpThreadEvent::EntryUpdated(index));
+            index += 1;
+        }
+        self.rewind_entries(index, cx);
+        self.last_rewind = Some(cursor_id);
+        Ok(())
+    }
+
+    fn rewind_entries(&mut self, index: usize, cx: &mut Context<Self>) {
+        let retained_terminals = self
+            .entries
+            .iter()
+            .take(index)
+            .flat_map(AgentThreadEntry::terminals)
+            .map(|terminal| terminal.entity_id())
+            .collect::<HashSet<_>>();
+        for entry in self.entries.iter().skip(index) {
+            if let AgentThreadEntry::Elicitation(id) = entry {
+                if let Some(ElicitationChange::Responded) =
+                    self.elicitations.cancel_elicitation_by_id(id)
+                {
+                    cx.emit(AcpThreadEvent::ElicitationResponded(id.clone()));
+                }
+                self.elicitations
+                    .elicitations
+                    .retain(|elicitation| elicitation.id != *id);
+            }
+            for terminal in entry.terminals() {
+                if retained_terminals.contains(&terminal.entity_id()) {
+                    continue;
+                }
+                let id = terminal.read(cx).id();
+                if let Some(terminal) = self.terminals.remove(id) {
+                    terminal.update(cx, |terminal, cx| terminal.kill(cx));
+                }
+            }
+        }
+        self.truncate_entries(index, cx);
+    }
+
+    /// Native rewinds also reject pending edits to the workspace.
     pub fn rewind(
         &mut self,
         client_id: ClientUserMessageId,
@@ -8910,25 +9273,7 @@ impl AcpThread {
             this.update(cx, |this, cx| {
                 this.flush_streaming_text(cx);
                 if let Some((ix, _)) = this.user_message_mut(&client_id) {
-                    // Collect all terminals from entries that will be removed
-                    let terminals_to_remove: Vec<acp_v2::TerminalId> = this.entries[ix..]
-                        .iter()
-                        .flat_map(|entry| entry.terminals())
-                        .filter_map(|terminal| terminal.read(cx).id().clone().into())
-                        .collect();
-
-                    let range = ix..this.entries.len();
-                    this.truncate_entries(ix, cx);
-                    cx.emit(AcpThreadEvent::EntriesRemoved(range));
-
-                    // Kill and remove the terminals
-                    for terminal_id in terminals_to_remove {
-                        if let Some(terminal) = this.terminals.remove(&terminal_id) {
-                            terminal.update(cx, |terminal, cx| {
-                                terminal.kill(cx);
-                            });
-                        }
-                    }
+                    this.rewind_entries(ix, cx);
                 }
                 this.action_log().update(cx, |action_log, cx| {
                     action_log.reject_all_edits(Some(telemetry), cx)
@@ -9151,6 +9496,7 @@ impl AcpThread {
         cwd: Option<PathBuf>,
         output_byte_limit: Option<u64>,
         sandbox_wrap: Option<SandboxWrap>,
+        shell: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
         let env = match &cwd {
@@ -9185,81 +9531,29 @@ impl AcpThread {
             let terminal_id = terminal_id.clone();
             async move |_this, cx| {
                 let env = env.await;
-                let shell = project
-                    .update(cx, |project, cx| {
-                        project
-                            .remote_client()
-                            .and_then(|r| r.read(cx).default_system_shell())
-                    })
-                    .unwrap_or_else(|| get_default_system_shell_preferring_bash());
 
+                let mut builder = ShellBuilder::new(&Shell::Program(shell), is_windows);
+                if headless
+                    || (cfg!(any(target_os = "linux", target_os = "windows"))
+                        && sandbox_wrap.is_some())
+                {
+                    builder = builder.non_interactive();
+                }
+                let (task_command, task_args) = builder
+                    .redirect_stdin_to_dev_null()
+                    .build(Some(command.clone()), &args);
                 // The sandbox owns the network proxy (for restricted-network
                 // policies) and injects the child's proxy env vars, returning
-                // the env to spawn with. On Windows, restricted host access is
-                // rejected inside the sandbox before command preparation.
-                #[cfg(target_os = "windows")]
-                let (task_command, task_args, task_env, sandbox, spawn_cwd) =
-                    if sandbox_wrap.is_some() {
-                        let (task_command, task_args) = task::ShellBuilder::new(
-                            &Shell::Program("/bin/sh".to_string()),
-                            false,
-                        )
-                        .non_interactive()
-                        .redirect_stdin_to_dev_null()
-                        .build(Some(command.clone()), &args);
-                        let wrap = cx.background_spawn(prepare_sandbox_wrap(
-                            task_command,
-                            task_args,
-                            cwd.clone(),
-                            sandbox_wrap,
-                            env,
-                        ));
-                        let timeout = cx.background_executor().timer(WSL_SANDBOX_WRAP_TIMEOUT);
-                        let (task_command, task_args, task_env, sandbox) = futures::select_biased! {
-                            result = wrap.fuse() => result?,
-                            _ = timeout.fuse() => return Err(anyhow::Error::new(
-                                sandbox::SandboxError::WslUnavailable(format!(
-                                    "WSL did not respond within {} seconds while preparing the sandboxed command",
-                                    WSL_SANDBOX_WRAP_TIMEOUT.as_secs()
-                                )),
-                            )),
-                        };
-                        (task_command, task_args, task_env, sandbox, None)
-                    } else {
-                        // No sandbox wrap means we're running unsandboxed, and
-                        // on Windows that deliberately changes the shell: the
-                        // sandboxed path runs under WSL's Linux bash, but this
-                        // fallback uses the host's `shell` against the native cwd.
-                        let mut builder = ShellBuilder::new(&Shell::Program(shell), is_windows);
-                        if headless {
-                            builder = builder.non_interactive();
-                        }
-                        let (task_command, task_args) = builder
-                            .redirect_stdin_to_dev_null()
-                            .build(Some(command.clone()), &args);
-                        (task_command, task_args, env, None, cwd.clone())
-                    };
-
-                #[cfg(not(target_os = "windows"))]
-                let (task_command, task_args, task_env, sandbox, spawn_cwd) = {
-                    let mut builder = ShellBuilder::new(&Shell::Program(shell), is_windows);
-                    if headless || (cfg!(target_os = "linux") && sandbox_wrap.is_some()) {
-                        builder = builder.non_interactive();
-                    }
-                    let (task_command, task_args) = builder
-                        .redirect_stdin_to_dev_null()
-                        .build(Some(command.clone()), &args);
-                    let (task_command, task_args, task_env, sandbox) = cx
-                        .background_spawn(prepare_sandbox_wrap(
-                            task_command,
-                            task_args,
-                            cwd.clone(),
-                            sandbox_wrap,
-                            env,
-                        ))
-                        .await?;
-                    (task_command, task_args, task_env, sandbox, cwd.clone())
-                };
+                // the env to spawn with.
+                let (task_command, task_args, task_env, sandbox) = cx
+                    .background_spawn(prepare_sandbox_wrap(
+                        task_command,
+                        task_args,
+                        cwd.clone(),
+                        sandbox_wrap,
+                        env,
+                    ))
+                    .await?;
                 let terminal = project
                     .update(cx, |project, cx| {
                         project.create_terminal_task(
@@ -9273,7 +9567,7 @@ impl AcpThread {
                                 hide: task::HideStrategy::Never,
                                 command: Some(task_command),
                                 args: task_args,
-                                cwd: spawn_cwd,
+                                cwd: cwd.clone(),
                                 env: task_env,
                                 ..Default::default()
                             },
@@ -9623,11 +9917,12 @@ fn update_markdown_in_place(markdown: &Entity<Markdown>, text: &str, cx: &mut Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::schema::IndexMap as AcpIndexMap;
     use anyhow::anyhow;
     use futures::stream::StreamExt as _;
     use futures::{channel::mpsc, future::LocalBoxFuture, select};
     use gpui::UpdateGlobal as _;
-    use gpui::{App, AsyncApp, TaskExt as _, TestAppContext, WeakEntity};
+    use gpui::{App, AsyncApp, TaskExt as _, TestAppContext, VisualTestContext, WeakEntity};
     use indoc::indoc;
     use project::{AgentId, FakeFs};
     use rand::{distr, prelude::*};
@@ -10469,7 +10764,7 @@ mod tests {
             let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
             let unknown = acp_v2::ContentBlock::Other(acp_v2::OtherContentBlock::new(
                 "_future",
-                std::collections::BTreeMap::from([
+                AcpIndexMap::from([
                     ("payload".to_string(), json!({"nested": [1, 2]})),
                     ("_meta".to_string(), json!({"source": "agent"})),
                 ]),
@@ -10699,7 +10994,7 @@ mod tests {
         cx.update(|cx| {
             let language_registry =
                 Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
-            let raw_fields = std::collections::BTreeMap::from([
+            let raw_fields = AcpIndexMap::from([
                 (
                     "payload".to_string(),
                     json!({"nested": [1, {"value": "original"}]}),
@@ -10739,6 +11034,60 @@ mod tests {
                 "Unknown content type is not supported."
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_threads_release_image_claims(cx: &mut TestAppContext) {
+        init_test(cx);
+        let first = new_test_thread(cx).await;
+        let second = new_test_thread(cx).await;
+        let cx = cx.add_empty_window();
+        let set_message = |thread: &Entity<AcpThread>,
+                           content: Option<Vec<acp_v2::ContentBlock>>,
+                           cx: &mut VisualTestContext| {
+            thread.update(cx, |thread, cx| {
+                let message = acp_v2::AgentMessage::new("answer").content(content);
+                thread.upsert_assistant_message(message, cx).unwrap();
+                only_keyed_message(thread).1.images().next().cloned()
+            })
+        };
+        let image = set_message(&first, Some(vec![message_test_image()]), cx).expect("image");
+        let is_cached = |cx: &mut VisualTestContext| cx.read(|cx| image.is_asset_cached(cx));
+        cx.update(|window, cx| image.clone().get_render_image(window, cx));
+
+        set_message(&second, Some(vec!["text".into()]), cx);
+        set_message(&second, Some(vec![message_test_image()]), cx);
+        first.update(cx, |thread, cx| thread.truncate_entries(0, cx));
+        assert!(is_cached(cx), "the second thread still has the image");
+
+        set_message(&second, None, cx);
+        drop(second);
+        cx.update(|_, _| {});
+        assert!(!is_cached(cx), "released with the second thread");
+
+        set_message(&first, Some(vec![message_test_image()]), cx);
+        cx.update(|window, cx| image.clone().get_render_image(window, cx));
+        first.update(cx, |thread, cx| thread.truncate_entries(0, cx));
+        assert!(!is_cached(cx), "truncation releases the image");
+    }
+
+    #[gpui::test]
+    async fn test_claims_images_of_entries_pushed_in_one_update(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let cx = cx.add_empty_window();
+        let image = thread.update(cx, |thread, cx| {
+            thread.push_user_content_block(None, message_test_image(), cx);
+            thread.push_assistant_content_block("reply".into(), false, cx);
+            thread.entries[0].images()[0].clone()
+        });
+        cx.update(|window, cx| image.clone().get_render_image(window, cx));
+        thread.update(cx, |thread, cx| thread.truncate_entries(1, cx));
+        assert!(cx.read(|cx| image.is_asset_cached(cx)));
+
+        drop(thread);
+        cx.update(|_, _| {});
+        assert!(!cx.read(|cx| image.is_asset_cached(cx)));
     }
 
     #[gpui::test]
@@ -11072,6 +11421,7 @@ mod tests {
             };
             let prepared = PreparedToolCallContent::prepare_v2(
                 vec![make_content("first", "first")],
+                ToolCallOrigin::AcpV2,
                 ToolTerminalResolver::registered(&HashMap::default()),
                 cx,
             )
@@ -11084,6 +11434,7 @@ mod tests {
             let original = content.markdown().expect("markdown").clone();
             let prepared = PreparedToolCallContent::prepare_v2(
                 vec![make_content("second", "second")],
+                ToolCallOrigin::AcpV2,
                 ToolTerminalResolver::registered(&HashMap::default()),
                 cx,
             )
@@ -11093,19 +11444,27 @@ mod tests {
                 &languages,
                 cx,
             );
-            let ToolCallContent::ContentBlock { block, meta } = &content else {
-                panic!("content block");
+            let ToolCallContent::Text {
+                markdown,
+                fragments,
+            } = &content
+            else {
+                panic!("text block");
             };
-            assert_eq!(block.markdown(), Some(&original));
+            let [fragment] = fragments.as_slice() else {
+                panic!("expected one fragment")
+            };
+            assert_eq!(markdown, &original);
             assert_eq!(
-                meta.as_ref().and_then(|meta| meta.get("outer")),
+                fragment.meta.as_ref().and_then(|meta| meta.get("outer")),
                 Some(&serde_json::json!("second"))
             );
-            let Some(acp_v2::ContentBlock::Text(source)) = block.source.as_ref() else {
-                panic!("retained text");
-            };
             assert_eq!(
-                source.meta.as_ref().and_then(|meta| meta.get("inner")),
+                fragment
+                    .content
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.get("inner")),
                 Some(&serde_json::json!("second"))
             );
         });
@@ -11390,7 +11749,8 @@ mod tests {
                 serde_json::from_value(serde_json::json!({"type":"future","payload":{"value":1}}))
                     .expect("unknown content");
             let prepared = PreparedToolCallContent::prepare_v2(
-                vec![acp_v2::ToolCallContent::Diff(diff.clone()), unknown.clone()],
+                vec![diff.clone().into(), unknown.clone()],
+                ToolCallOrigin::AcpV2,
                 ToolTerminalResolver::registered(&HashMap::default()),
                 cx,
             )
@@ -11430,6 +11790,50 @@ mod tests {
             };
             assert_eq!(source, &unknown);
             assert!(!markdown.read(cx).source().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn test_tool_content_session_references_are_kept_from_v1_and_v2(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+            let meta = acp_v2::Meta::from_iter([("revision".into(), 1.into())]);
+            let mut prepared = PreparedToolCallContent::prepare(
+                vec![acp_v1::ToolCallContent::Session(
+                    acp_v1::SessionReference::new("from-v1").meta(meta.clone()),
+                )],
+                ToolTerminalResolver::registered(&HashMap::default()),
+                cx,
+            )
+            .expect("prepare v1 content");
+            prepared.extend(
+                PreparedToolCallContent::prepare_v2(
+                    vec![acp_v2::ToolCallContent::Session(
+                        acp_v2::SessionReference::new("from-v2"),
+                    )],
+                    ToolCallOrigin::AcpV2,
+                    ToolTerminalResolver::registered(&HashMap::default()),
+                    cx,
+                )
+                .expect("prepare v2 content"),
+            );
+            let content: Vec<_> = prepared
+                .into_iter()
+                .map(|content| ToolCallContent::from_prepared(content, &languages, cx))
+                .collect();
+            let [
+                ToolCallContent::SessionReference(from_v1),
+                ToolCallContent::SessionReference(from_v2),
+            ] = content.as_slice()
+            else {
+                panic!("expected two session references, got {content:?}");
+            };
+            assert_eq!(
+                from_v1,
+                &acp_v2::SessionReference::new("from-v1").meta(meta)
+            );
+            assert_eq!(from_v2, &acp_v2::SessionReference::new("from-v2"));
         });
     }
 
@@ -11524,7 +11928,7 @@ mod tests {
             let Some((image, dimensions)) = block.image() else {
                 panic!("expected image block, got {block:?}");
             };
-            assert_eq!(image.format(), gpui::ImageFormat::Png);
+            assert_eq!(image.format(), gpui::ImageFormat::PNG);
             assert_eq!(
                 dimensions.map(|size| (size.width, size.height)),
                 Some((1, 1))
@@ -12206,6 +12610,40 @@ mod tests {
             assert!(
                 reused.read(cx).output().is_none(),
                 "duplicate legacy exit must not restore completion"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_v2_terminal_output_starts_lines_at_column_zero(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let terminal_id = acp_v2::TerminalId::new("piped-terminal");
+        thread
+            .update(cx, |thread, cx| {
+                thread.upsert_display_terminal(
+                    terminal_id.clone(),
+                    DisplayTerminalPatch {
+                        output: MaybeUndefined::Value(DisplayTerminalOutput {
+                            data: b"snapshot one\nsnapshot two\n".to_vec(),
+                            meta: None,
+                        }),
+                        ..Default::default()
+                    },
+                    cx,
+                )?;
+                thread.append_display_terminal_output(terminal_id.clone(), b"chunk one\n", cx)?;
+                thread.append_display_terminal_output(terminal_id.clone(), b"split crlf\r", cx)?;
+                thread.append_display_terminal_output(terminal_id.clone(), b"\nlast", cx)
+            })
+            .expect("snapshot and chunks");
+        let terminal = thread.read_with(cx, |thread, _| {
+            thread.terminal(terminal_id.clone()).expect("terminal")
+        });
+        terminal.read_with(cx, |terminal, cx| {
+            assert_eq!(
+                terminal.inner().read(cx).get_content().trim_end(),
+                "snapshot one\nsnapshot two\nchunk one\nsplit crlf\nlast"
             );
         });
     }
@@ -12913,10 +13351,7 @@ mod tests {
 
         let source = vec![acp_v2::ContentBlock::Other(acp_v2::OtherContentBlock::new(
             "_future",
-            std::collections::BTreeMap::from([(
-                "payload".into(),
-                json!({"private": [null, true]}),
-            )]),
+            AcpIndexMap::from([("payload".into(), json!({"private": [null, true]}))]),
         ))];
         let rejected = thread.update(cx, |thread, cx| thread.send(source.clone(), cx));
         let rejected_id = rejected.id;
@@ -12979,6 +13414,357 @@ mod tests {
             .await
             .expect("receipt session should be created");
         (thread, connection)
+    }
+
+    /// Session messages take chunks through their own API, which also records participants.
+    fn append_keyed_chunk(
+        thread: &mut AcpThread,
+        kind: MessageKind,
+        chunk: acp_v2::ContentChunk,
+        cx: &mut Context<AcpThread>,
+    ) -> Result<()> {
+        if kind == MessageKind::Session {
+            thread.append_session_message_chunk(
+                acp_v2::SessionMessageChunk::new(chunk.message_id, chunk.content).meta(chunk.meta),
+                cx,
+            )
+        } else {
+            thread.append_message_chunk(kind, chunk, cx)
+        }
+    }
+
+    async fn new_agent_owned_test_thread(
+        cx: &mut TestAppContext,
+    ) -> (Entity<AcpThread>, Rc<StubAgentConnection>) {
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let connection = Rc::new(StubAgentConnection::new());
+        let thread = cx.update(|cx| {
+            let action_log = cx.new(|_| ActionLog::new(project.clone()));
+            cx.new(|cx| {
+                AcpThread::new(
+                    Some(acp_v2::SessionId::new("parent")),
+                    None,
+                    None,
+                    connection.clone(),
+                    project,
+                    action_log,
+                    acp_v2::SessionId::new("child"),
+                    watch::Receiver::constant(acp_v2::PromptCapabilities::new()),
+                    cx,
+                )
+                .agent_owned()
+            })
+        });
+        cx.update(|cx| connection.track_session(&thread, cx));
+        (thread, connection)
+    }
+
+    fn idle_with(stop_reason: acp_v2::StopReason) -> acp_v2::StateUpdate {
+        acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new().stop_reason(stop_reason))
+    }
+
+    fn legacy_permission_request(
+        thread: &mut AcpThread,
+        tool_call_id: &str,
+        cx: &mut Context<AcpThread>,
+    ) -> Task<RequestPermissionOutcome> {
+        thread
+            .request_tool_call_authorization(
+                acp_v1::ToolCall::new(acp_v1::ToolCallId::new(tool_call_id), "Edit").into(),
+                PermissionOptions::Flat(vec![acp_v2::PermissionOption::new(
+                    "allow",
+                    "Allow",
+                    acp_v2::PermissionOptionKind::AllowOnce,
+                )]),
+                AuthorizationKind::PermissionGrant,
+                cx,
+            )
+            .expect("permission request")
+    }
+
+    #[gpui::test]
+    async fn repeated_child_idle_after_background_output_is_not_another_completion(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (child, _) = new_agent_owned_test_thread(cx).await;
+        child.update(cx, |child, cx| {
+            child
+                .update_v2_subagent_state(acp_v2::StateUpdate::Running(Default::default()), cx)
+                .expect("running");
+            child
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("foreground").content(vec!["finished".into()]),
+                    cx,
+                )
+                .expect("foreground output");
+            child
+                .update_v2_subagent_state(idle_with(acp_v2::StopReason::EndTurn), cx)
+                .expect("idle");
+            let boundary = child.entries().len();
+            child
+                .upsert_wire_tool_call(acp_v2::ToolCallUpdate::new("background"), cx)
+                .expect("background update");
+            child
+                .update_v2_subagent_state(acp_v2::StateUpdate::Idle(Default::default()), cx)
+                .expect("another idle snapshot");
+            assert!(child.subagent_outcome_after(boundary).is_none());
+            assert_eq!(child.subagent_outcomes.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_cancelling_a_subagent_needs_its_parents_permission(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (thread, connection) = new_agent_owned_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                    cx,
+                )
+                .expect("running");
+        });
+        let refused = thread.update(cx, |thread, cx| thread.cancel(cx));
+        assert!(refused.await.is_err());
+        assert!(connection.take_cancel_calls().is_empty());
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_subagent_association(
+                    &acp_v2::SubagentUpdate::new("child").capabilities(
+                        acp_v2::SubagentSessionCapabilities::new()
+                            .cancel(acp_v2::SessionCancelCapabilities::new()),
+                    ),
+                    cx,
+                )
+                .expect("subagent")
+        });
+        // A v1 subagent's permission requests are anchored to its tool calls.
+        let permission = thread.update(cx, |thread, cx| {
+            legacy_permission_request(thread, "edit", cx)
+        });
+        let cancellation = thread.update(cx, |thread, cx| thread.cancel(cx));
+        assert_eq!(
+            connection.take_cancel_calls(),
+            vec![acp_v2::SessionId::new("child")]
+        );
+        thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.pending_permission_requests().count(), 0);
+        });
+        assert!(matches!(
+            permission.await,
+            RequestPermissionOutcome::Cancelled
+        ));
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(idle_with(acp_v2::StopReason::Cancelled), cx)
+                .expect("idle")
+        });
+        cancellation
+            .await
+            .expect("the subagent confirmed cancellation");
+    }
+
+    #[gpui::test]
+    async fn test_a_cancelled_subagent_releases_its_pending_actions(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (thread, _connection) = new_agent_owned_test_thread(cx).await;
+        let running = || acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new());
+        thread.update(cx, |thread, cx| {
+            thread.update_session_state(running(), cx).expect("running");
+        });
+        let (generic, legacy, elicitation) = thread.update(cx, |thread, cx| {
+            let request = test_generic_permission_request(thread, "allow");
+            let (_, generic) = thread.request_permission(request, cx).expect("request");
+            let legacy = legacy_permission_request(thread, "edit", cx);
+            let session_id = thread.session_id().clone();
+            let elicitation = thread
+                .request_elicitation(
+                    acp_v2::CreateElicitationRequest::new(
+                        acp_v2::ElicitationFormMode::new(
+                            acp_v2::ElicitationSessionScope::new(session_id),
+                            acp_v2::ElicitationSchema::new().string("name", true),
+                        ),
+                        "Provide a name",
+                    ),
+                    cx,
+                )
+                .expect("elicitation");
+            (generic, legacy, elicitation)
+        });
+
+        // Work that ends normally may leave background requests that still apply.
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(idle_with(acp_v2::StopReason::EndTurn), cx)
+                .expect("idle");
+            assert_eq!(thread.pending_permission_requests().count(), 2);
+            thread.update_session_state(running(), cx).expect("running");
+        });
+
+        // Zed did not cancel this subagent: its work stopped with an ancestor's.
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(idle_with(acp_v2::StopReason::Cancelled), cx)
+                .expect("idle");
+            assert_eq!(thread.pending_permission_requests().count(), 0);
+            let (_, tool_call) = thread
+                .tool_call(&acp_v2::ToolCallId::new("edit"))
+                .expect("tool call");
+            assert_eq!(tool_call.status(), ToolCallStatus::Canceled);
+            let elicitation_id = thread
+                .entries()
+                .iter()
+                .find_map(|entry| match entry {
+                    AgentThreadEntry::Elicitation(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .expect("elicitation entry");
+            let (_, elicitation) = thread.elicitation(&elicitation_id).expect("elicitation");
+            assert!(matches!(elicitation.status, ElicitationStatus::Canceled));
+        });
+        assert_eq!(
+            generic.await,
+            acp_v2::RequestPermissionOutcome::Cancelled(Default::default())
+        );
+        assert!(matches!(legacy.await, RequestPermissionOutcome::Cancelled));
+        assert!(matches!(
+            elicitation.await.action,
+            acp_v2::ElicitationAction::Cancel
+        ));
+    }
+
+    #[gpui::test]
+    async fn test_agent_owned_sessions_report_activity_without_accepting_prompts(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (thread, _connection) = new_agent_owned_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            assert!(thread.uses_reported_activity());
+            assert_eq!(
+                thread.foreground_activity(),
+                ForegroundActivity::Unconfirmed
+            );
+            assert!(!thread.can_retry(cx));
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                    cx,
+                )
+                .expect("agent-owned sessions accept reported state");
+            assert_eq!(thread.status(), ThreadStatus::Generating);
+        });
+
+        let submission = thread.update(cx, |thread, cx| thread.send(vec!["prompt".into()], cx));
+        let submission_id = submission.id;
+        cx.run_until_parked();
+        assert!(submission.await.is_err());
+        thread.read_with(cx, |thread, _| {
+            assert!(matches!(
+                thread
+                    .submission(submission_id)
+                    .expect("rejected prompt")
+                    .state,
+                SubmissionState::Failed(_)
+            ));
+        });
+
+        let retry = thread.update(cx, |thread, cx| thread.retry(cx));
+        cx.run_until_parked();
+        assert!(retry.await.is_err());
+        thread.read_with(cx, |thread, _| {
+            assert!(thread.entries().is_empty());
+            assert!(thread.running_turn.is_none());
+            assert_eq!(thread.foreground_activity(), ForegroundActivity::Running);
+            assert_eq!(thread.activity_generation(), 1);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_unknown_activity_is_unconfirmed_without_ending_work(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (thread, _) = new_receipt_test_thread(cx).await;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&thread, {
+                let events = events.clone();
+                move |_, event, _| match event {
+                    AcpThreadEvent::Stopped {
+                        activity_generation,
+                        stop_reason,
+                        ..
+                    } => events.borrow_mut().push(format!(
+                        "stopped {activity_generation} {}",
+                        matches!(stop_reason, Some(acp_v2::StopReason::Error(_)))
+                    )),
+                    AcpThreadEvent::ActivityConfirmedIdle => {
+                        events.borrow_mut().push("confirmed idle".to_string())
+                    }
+                    _ => {}
+                }
+            })
+        });
+        let running = || acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new());
+        let unknown = || acp_v2::StateUpdate::Unknown(acp_v2::UnknownStateUpdate::new());
+
+        thread.update(cx, |thread, cx| {
+            thread.update_session_state(running(), cx).expect("running");
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+
+        thread.update(cx, |thread, cx| {
+            thread.update_session_state(unknown(), cx).expect("unknown");
+            assert_eq!(thread.foreground_activity(), ForegroundActivity::Unknown);
+            assert_eq!(thread.status(), ThreadStatus::Unconfirmed);
+            assert!(!thread.is_waiting_for_confirmation());
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(running(), cx)
+                .expect("running again");
+            assert_eq!(
+                thread.activity_generation(),
+                1,
+                "unknown must not end the work that was in progress"
+            );
+            thread
+                .update_session_state(unknown(), cx)
+                .expect("unknown again");
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Idle(
+                        acp_v2::IdleStateUpdate::new()
+                            .stop_reason(acp_v2::StopReason::Error(acp_v2::ErrorStopReason::new())),
+                    ),
+                    cx,
+                )
+                .expect("failed idle");
+            assert!(thread.had_error());
+        });
+        cx.run_until_parked();
+        assert_eq!(*events.borrow(), ["stopped 1 true"]);
+
+        events.borrow_mut().clear();
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(unknown(), cx)
+                .expect("unknown while idle");
+            thread
+                .update_session_state(
+                    acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new()),
+                    cx,
+                )
+                .expect("idle");
+            assert_eq!(thread.activity_generation(), 1);
+        });
+        cx.run_until_parked();
+        assert_eq!(*events.borrow(), ["confirmed idle"]);
     }
 
     #[gpui::test]
@@ -13147,7 +13933,10 @@ mod tests {
                         SubmissionState::Disconnected { receipt } if receipt == &expected_receipt)
                 );
                 assert!(!thread.has_unsettled_submissions());
-                assert_eq!(thread.foreground_activity(), ForegroundActivity::Running);
+                assert_eq!(
+                    thread.foreground_activity(),
+                    ForegroundActivity::Unconfirmed
+                );
             });
             cx.run_until_parked();
         }
@@ -13622,7 +14411,7 @@ mod tests {
             "outgoing".into(),
             acp_v2::ContentBlock::Other(acp_v2::OtherContentBlock::new(
                 "_future",
-                std::collections::BTreeMap::from([
+                AcpIndexMap::from([
                     ("payload".into(), json!({"nested": [null, true]})),
                     ("_meta".into(), json!({"origin": "outgoing"})),
                 ]),
@@ -13894,10 +14683,7 @@ mod tests {
                     stop_reason,
                     acp_v2::StopReason::Other(acp_v2::OtherStopReason::new(
                         "_custom",
-                        std::collections::BTreeMap::from([(
-                            "detail".into(),
-                            json!({"nested": [null, true]}),
-                        )]),
+                        AcpIndexMap::from([("detail".into(), json!({"nested": [null, true]}),)]),
                     )),
                 );
             }
@@ -14575,7 +15361,8 @@ mod tests {
                     Some(&snapshot_meta)
                 );
                 thread.upsert_context_compaction_update(
-                    acp_v2::CompactionUpdate::new("metadata", acp_v2::CompactionStatus::InProgress)
+                    acp_v2::CompactionUpdate::new("metadata")
+                        .status(acp_v2::CompactionStatus::InProgress)
                         .summary(vec![block.clone()])
                         .meta(metadata.clone()),
                     cx,
@@ -14674,6 +15461,130 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    async fn test_fork_cursor_at_end_is_the_latest_one_after_the_last_entity(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let fork = || acp_v2::CursorCapabilities::new().fork(acp_v2::CursorForkCapabilities::new());
+        let reply = |position| {
+            acp_v2::CursorAnchor::AgentMessage(acp_v2::CursorMessageAnchor::new("reply", position))
+        };
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("reply").content(vec!["Hello".into()]),
+                    cx,
+                )
+                .expect("reply");
+            for update in [
+                acp_v2::CursorUpdate::new("first-end")
+                    .capabilities(fork())
+                    .anchor(reply(acp_v2::CursorAnchorPosition::After)),
+                acp_v2::CursorUpdate::new("second-end")
+                    .capabilities(fork())
+                    .anchor(reply(acp_v2::CursorAnchorPosition::After)),
+                acp_v2::CursorUpdate::new("not-forkable")
+                    .anchor(reply(acp_v2::CursorAnchorPosition::After)),
+                acp_v2::CursorUpdate::new("before-reply")
+                    .capabilities(fork())
+                    .anchor(reply(acp_v2::CursorAnchorPosition::Before)),
+            ] {
+                thread.apply_cursor_update(update, cx);
+            }
+            assert_eq!(thread.fork_cursor_at_end(), Some("second-end".into()));
+
+            thread.apply_cursor_update(
+                acp_v2::CursorUpdate::new("second-end").capabilities(MaybeUndefined::Null),
+                cx,
+            );
+            assert_eq!(thread.fork_cursor_at_end(), Some("first-end".into()));
+
+            // The agent has not echoed this prompt with an ID, so no cursor lies after it.
+            thread.push_user_content_block(None, "Next".into(), cx);
+            assert_eq!(thread.fork_cursor_at_end(), None);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_agent_rewind_inside_an_assistant_entry(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            let terminal = |id| acp_v2::ToolCallContent::Terminal(acp_v2::Terminal::new(id));
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("earlier").content(vec![terminal("shared")]),
+                    cx,
+                )
+                .expect("earlier tool");
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("reply").content(vec!["Keep".into()]),
+                    cx,
+                )
+                .expect("reply");
+            let after_reply = acp_v2::CursorAnchor::AgentMessage(acp_v2::CursorMessageAnchor::new(
+                "reply",
+                acp_v2::CursorAnchorPosition::After,
+            ));
+            let fork =
+                acp_v2::CursorCapabilities::new().fork(acp_v2::CursorForkCapabilities::new());
+            thread.apply_cursor_update(
+                acp_v2::CursorUpdate::new("keep")
+                    .anchor(after_reply.clone())
+                    .capabilities(fork.clone()),
+                cx,
+            );
+            thread.apply_cursor_update(acp_v2::CursorUpdate::new("undo").anchor(after_reply), cx);
+            thread
+                .upsert_thought(
+                    acp_v2::AgentThought::new("reply").content(vec!["Remove".into()]),
+                    cx,
+                )
+                .expect("thought with the same ID");
+            thread.apply_cursor_update(
+                acp_v2::CursorUpdate::new("discard")
+                    .anchor(acp_v2::CursorAnchor::AgentThought(
+                        acp_v2::CursorMessageAnchor::new(
+                            "reply",
+                            acp_v2::CursorAnchorPosition::After,
+                        ),
+                    ))
+                    .capabilities(fork),
+                cx,
+            );
+            assert_eq!(thread.fork_cursor_at_end(), Some("discard".into()));
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("later")
+                        .content(vec![terminal("shared"), terminal("later")]),
+                    cx,
+                )
+                .expect("later tool");
+            thread.upsert_context_compaction_update(acp_v2::CompactionUpdate::new("compact"), cx);
+            thread
+                .apply_session_rewound("undo".into(), cx)
+                .expect("agent-initiated rewind");
+            let [
+                AgentThreadEntry::ToolCall(_),
+                AgentThreadEntry::AssistantMessage(message),
+            ] = thread.entries()
+            else {
+                panic!("expected the earlier tool and part of the assistant message");
+            };
+            assert_eq!(message.chunks.len(), 1);
+            assert_eq!(thread.fork_cursor_at_end(), Some("keep".into()));
+            assert!(thread.terminal("shared".into()).is_ok());
+            assert!(thread.terminal("later".into()).is_err());
+            for id in ["undo", "discard"] {
+                assert!(thread.apply_session_rewound(id.into(), cx).is_err());
+            }
+            assert_eq!(thread.entries().len(), 2);
+        });
     }
 
     #[gpui::test]
@@ -16880,7 +17791,7 @@ mod tests {
             )),
             acp_v2::ContentBlock::Other(acp_v2::OtherContentBlock::new(
                 "_future_summary",
-                std::collections::BTreeMap::from([(
+                AcpIndexMap::from([(
                     "payload".into(),
                     serde_json::json!({"nested": [1, {"value": "retained"}]}),
                 )]),
@@ -16894,16 +17805,15 @@ mod tests {
         expected_metadata.insert("original".into(), json!(true));
         thread.update(cx, |thread, cx| {
             thread.upsert_context_compaction_update(
-                acp_v2::CompactionUpdate::new("first", acp_v2::CompactionStatus::Completed)
+                acp_v2::CompactionUpdate::new("first")
+                    .status(acp_v2::CompactionStatus::Completed)
                     .summary(source.clone())
                     .meta(metadata.clone()),
                 cx,
             );
             thread.upsert_context_compaction_update(
-                acp_v2::CompactionUpdate::new(
-                    "first",
-                    acp_v2::CompactionStatus::Other("_future".into()),
-                ),
+                acp_v2::CompactionUpdate::new("first")
+                    .status(acp_v2::CompactionStatus::Other("_future".into())),
                 cx,
             );
             let late_text = acp_v2::ContentBlock::from("late text");
@@ -16940,18 +17850,17 @@ mod tests {
         );
         thread.update(cx, |thread, cx| {
             thread.upsert_context_compaction_update(
-                acp_v2::CompactionUpdate::new("first", acp_v2::CompactionStatus::Failed)
+                acp_v2::CompactionUpdate::new("first")
+                    .status(acp_v2::CompactionStatus::Failed)
                     .error("failure detail")
                     .meta(acp_v2::Meta::new()),
                 cx,
             );
-            thread.upsert_context_compaction_update(
-                acp_v2::CompactionUpdate::new("first", acp_v2::CompactionStatus::Failed),
-                cx,
-            );
+            thread.upsert_context_compaction_update(acp_v2::CompactionUpdate::new("first"), cx);
             let Some(AgentThreadEntry::ContextCompaction(first)) = thread.entries.first() else {
                 panic!("the original compaction must remain");
             };
+            assert_eq!(first.status, ContextCompactionStatus::Failed);
             assert_eq!(first.summary.source_blocks(), source);
             assert_eq!(first.meta, Some(expected_metadata.clone()));
             assert_eq!(
@@ -16964,7 +17873,8 @@ mod tests {
                 "failure detail"
             );
             thread.upsert_context_compaction_update(
-                acp_v2::CompactionUpdate::new("first", acp_v2::CompactionStatus::Failed)
+                acp_v2::CompactionUpdate::new("first")
+                    .status(MaybeUndefined::Null)
                     .summary(MaybeUndefined::Null)
                     .error(MaybeUndefined::Null)
                     .meta(MaybeUndefined::Null),
@@ -16973,6 +17883,7 @@ mod tests {
             let Some(AgentThreadEntry::ContextCompaction(first)) = thread.entries.first() else {
                 panic!("clearing details must not remove the compaction");
             };
+            assert!(first.is_in_progress());
             assert!(first.summary.source_blocks().is_empty());
             assert_eq!(first.summary.blocks().len(), 0);
             assert!(first.error.is_none());
@@ -17176,6 +18087,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    util::get_default_system_shell_preferring_bash(),
                     cx,
                 )
             })
@@ -17205,6 +18117,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    util::get_default_system_shell_preferring_bash(),
                     cx,
                 )
             })
@@ -17716,6 +18629,7 @@ mod tests {
             let empty = ToolCall::from_patch(
                 "fallback".into(),
                 ToolCallPatch::legacy(acp_v1::ToolCallUpdateFields::new(), None),
+                ToolCallOrigin::AcpV1,
                 languages,
                 ToolTerminalResolver::registered(&thread.terminals),
                 cx,
@@ -17787,19 +18701,28 @@ mod tests {
                 serde_json::to_value(&call.meta).expect("metadata"),
                 json!({"opaque": {"nested": [1, 2]}})
             );
-            let [ToolCallContent::ContentBlock { block, meta }] = call.content() else {
-                panic!("one protocol content block");
+            let [
+                ToolCallContent::Text {
+                    markdown,
+                    fragments,
+                },
+            ] = call.content()
+            else {
+                panic!("one text block");
+            };
+            let [fragment] = fragments.as_slice() else {
+                panic!("one protocol content item")
             };
             assert_eq!(
-                serde_json::to_value(&block.source).expect("source"),
-                json!({"type": "text", "text": "body", "_meta": {"block": true}})
+                serde_json::to_value(&fragment.content).expect("source"),
+                json!({"text": "body", "_meta": {"block": true}})
             );
             assert_eq!(
-                serde_json::to_value(meta).expect("envelope"),
+                serde_json::to_value(&fragment.meta).expect("envelope"),
                 json!({"envelope": true})
             );
             let label = call.label.clone();
-            let output = block.markdown().expect("body").clone();
+            let output = markdown.clone();
             let input = call.raw_input_markdown.clone().expect("input");
 
             for patch in [
@@ -17876,6 +18799,75 @@ mod tests {
             assert_eq!(index, 0);
             assert_eq!(call.content()[0].to_markdown(cx), "refilled");
             assert_eq!(call.status(), ToolCallStatus::Completed);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_adjacent_tool_text_renders_together_across_snapshots_and_chunks(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            let chunk =
+                |content: acp_v2::ContentBlock| acp_v2::ToolCallContentChunk::new("tool", content);
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("tool")
+                        .content(vec!["**First".into(), " item**: ".into()]),
+                    cx,
+                )
+                .expect("snapshot");
+            for chunk in [
+                chunk("Str".into()),
+                chunk("eam".into()),
+                chunk(acp_v2::ContentBlock::ResourceLink(
+                    acp_v2::ResourceLink::new("notes", "file:///notes.md"),
+                )),
+                chunk(" after link".into()),
+                chunk(acp_v2::ContentBlock::Text(
+                    acp_v2::TextContent::new(" annotated")
+                        .annotations(acp_v2::Annotations::new().priority(0.5)),
+                )),
+                chunk(" plain".into()),
+                acp_v2::ToolCallContentChunk::new(
+                    "tool",
+                    acp_v2::ToolCallContent::Content(Box::new(
+                        acp_v2::Content::new(" with meta")
+                            .meta(acp_v2::Meta::from_iter([("item".into(), json!(true))])),
+                    )),
+                ),
+            ] {
+                thread
+                    .append_tool_call_content_chunk(chunk, cx)
+                    .expect("tool chunk");
+            }
+            let (_, call) = thread.tool_call(&"tool".into()).expect("tool");
+            let [
+                before_link,
+                ToolCallContent::ContentBlock { block, .. },
+                ToolCallContent::Text {
+                    fragments,
+                    markdown,
+                },
+            ] = call.content()
+            else {
+                panic!("a resource link separates two text runs");
+            };
+            assert_eq!(before_link.to_markdown(cx), "**First item**: Stream");
+            assert!(block.as_view().resource_link().is_some());
+            assert_eq!(
+                markdown.read(cx).source(),
+                " after link annotated plain with meta"
+            );
+            let [_, annotated, _, with_meta] = fragments.as_slice() else {
+                panic!("four source fragments")
+            };
+            assert!(annotated.content.annotations.is_some());
+            assert_eq!(
+                with_meta.meta.as_ref().and_then(|meta| meta.get("item")),
+                Some(&json!(true))
+            );
         });
     }
 
@@ -18750,6 +19742,42 @@ mod tests {
                         )
                     );
                 }
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn v2_tool_titles_remain_plain_text_on_create_and_update(cx: &mut TestAppContext) {
+        use markdown::parser::{MarkdownEvent, MarkdownTag};
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        for kind in [acp_v2::ToolKind::Read, acp_v2::ToolKind::Edit] {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .upsert_wire_tool_call(
+                        acp_v2::ToolCallUpdate::new("tool")
+                            .kind(kind)
+                            .title("**literal**"),
+                        cx,
+                    )
+                    .expect("tool upsert");
+            });
+            cx.run_until_parked();
+            thread.read_with(cx, |thread, cx| {
+                let (_, tool) = thread.tool_call(&"tool".into()).expect("tool");
+                let label = tool.label.read(cx);
+                assert_eq!(label.source(), "**literal**");
+                assert!(
+                    !label
+                        .parsed_markdown()
+                        .events()
+                        .iter()
+                        .any(|(_, event)| matches!(
+                            event,
+                            MarkdownEvent::Start(MarkdownTag::Strong)
+                        ))
+                );
+                assert!(tool.to_markdown(cx).contains(r"\*\*literal\*\*"));
             });
         }
     }
@@ -20464,10 +21492,12 @@ mod tests {
 
     fn question_test_answer(value: &str) -> acp_v2::CreateElicitationResponse {
         acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Accept(
-            acp_v2::ElicitationAcceptAction::new().content(std::collections::BTreeMap::from([(
-                "answer".into(),
-                acp_v2::ElicitationContentValue::from(value),
-            )])),
+            acp_v2::ElicitationAcceptAction::new().content(
+                agent_client_protocol::schema::IndexMap::from([(
+                    "answer".into(),
+                    acp_v2::ElicitationContentValue::from(value),
+                )]),
+            ),
         ))
     }
 
@@ -21552,7 +22582,7 @@ mod tests {
             elicitation_id
         });
 
-        let expected_content = std::collections::BTreeMap::from([(
+        let expected_content = AcpIndexMap::from([(
             "name".to_string(),
             acp_v2::ElicitationContentValue::from("Ada"),
         )]);
@@ -21929,7 +22959,7 @@ mod tests {
 
         let response = acp_v2::CreateElicitationResponse::new(acp_v2::OtherElicitationAction::new(
             "_defer",
-            std::collections::BTreeMap::from([(
+            AcpIndexMap::from([(
                 "reason".to_string(),
                 serde_json::json!({"opaque": [1, null]}),
             )]),
@@ -22826,7 +23856,7 @@ mod tests {
                     acp_v2::OtherElicitationMode::new(
                         "future",
                         acp_v2::ElicitationSessionScope::new(session_id),
-                        std::collections::BTreeMap::new(),
+                        AcpIndexMap::new(),
                     ),
                     "Use a future input mode",
                 ),
@@ -22852,7 +23882,7 @@ mod tests {
                     acp_v2::OtherElicitationMode::new(
                         "future",
                         acp_v2::ElicitationRequestScope::new(acp_v2::RequestId::Number(1)),
-                        std::collections::BTreeMap::new(),
+                        AcpIndexMap::new(),
                     ),
                     "Use a future input mode",
                 ),
@@ -23060,26 +24090,15 @@ mod tests {
         fn set_title(
             &self,
             _session_id: &acp_v2::SessionId,
-            _cx: &App,
-        ) -> Option<Rc<dyn AgentSessionSetTitle>> {
-            Some(Rc::new(FakeAgentSessionSetTitle {
-                calls: self.set_title_calls.clone(),
-            }))
+            title: SharedString,
+            _cx: &mut App,
+        ) -> Option<Task<Result<SharedString>>> {
+            self.set_title_calls.borrow_mut().push(title.clone());
+            Some(Task::ready(Ok(title)))
         }
 
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
-        }
-    }
-
-    struct FakeAgentSessionSetTitle {
-        calls: Rc<RefCell<Vec<SharedString>>>,
-    }
-
-    impl AgentSessionSetTitle for FakeAgentSessionSetTitle {
-        fn run(&self, title: SharedString, _cx: &mut App) -> Task<Result<()>> {
-            self.calls.borrow_mut().push(title);
-            Task::ready(Ok(()))
         }
     }
 
@@ -23953,6 +24972,41 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn usage_metadata_patches_only_its_own_record(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            for (patch, expected) in [
+                (
+                    json!({
+                        "_meta": {"kept": true, "removed": 1, "nested": {"old": 1}},
+                        "cost": {"amount": 1, "currency": "USD", "_meta": {"billed": true}}
+                    }),
+                    json!({"kept": true, "removed": 1, "nested": {"old": 1}}),
+                ),
+                (
+                    json!({"_meta": {"removed": null, "nested": {"new": 2}}}),
+                    json!({"kept": true, "nested": {"new": 2}}),
+                ),
+                (json!({}), json!({"kept": true, "nested": {"new": 2}})),
+                (json!({"_meta": null}), json!(null)),
+            ] {
+                thread.update_usage(serde_json::from_value(patch).expect("usage update"), cx);
+                assert!(thread.token_usage().is_none());
+                assert_eq!(
+                    serde_json::to_value(&thread.usage_meta).expect("usage metadata"),
+                    expected
+                );
+                assert_eq!(
+                    serde_json::to_value(&thread.cost().expect("cost").meta)
+                        .expect("cost metadata"),
+                    json!({"billed": true})
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
     async fn test_usage_update_populates_token_usage_and_cost(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -23979,8 +25033,8 @@ mod tests {
 
         thread.read_with(cx, |thread, _| {
             let usage = thread.token_usage().expect("token_usage should be set");
-            assert_eq!(usage.max_tokens, 10000);
-            assert_eq!(usage.used_tokens, 5000);
+            assert_eq!(usage.max_tokens, Some(10000));
+            assert_eq!(usage.used_tokens, Some(5000));
 
             let cost = thread.cost().expect("cost should be set");
             assert!((cost.amount - 0.42).abs() < f64::EPSILON);
@@ -24028,8 +25082,8 @@ mod tests {
             let usage = thread
                 .token_usage()
                 .expect("context compaction should not clear token usage on its own");
-            assert_eq!(usage.used_tokens, 5000);
-            assert_eq!(usage.max_tokens, 10000);
+            assert_eq!(usage.used_tokens, Some(5000));
+            assert_eq!(usage.max_tokens, Some(10000));
 
             let cost = thread
                 .cost()
@@ -24050,8 +25104,8 @@ mod tests {
             let usage = thread
                 .token_usage()
                 .expect("token_usage should be restored by the next usage update");
-            assert_eq!(usage.used_tokens, 1000);
-            assert_eq!(usage.max_tokens, 10000);
+            assert_eq!(usage.used_tokens, Some(1000));
+            assert_eq!(usage.max_tokens, Some(10000));
         });
     }
 
@@ -24089,7 +25143,7 @@ mod tests {
 
         thread.read_with(cx, |thread, _| {
             let usage = thread.token_usage().expect("token_usage should be set");
-            assert_eq!(usage.used_tokens, 2000);
+            assert_eq!(usage.used_tokens, Some(2000));
 
             let cost = thread.cost().expect("cost should be preserved");
             assert!((cost.amount - 0.10).abs() < f64::EPSILON);
@@ -24137,8 +25191,12 @@ mod tests {
 
         thread.read_with(cx, |thread, _| {
             let usage = thread.token_usage().expect("token_usage should be set");
-            assert_eq!(usage.max_tokens, 10000, "max_tokens from UsageUpdate");
-            assert_eq!(usage.used_tokens, 3000, "used_tokens from UsageUpdate");
+            assert_eq!(usage.max_tokens, Some(10000), "max_tokens from UsageUpdate");
+            assert_eq!(
+                usage.used_tokens,
+                Some(3000),
+                "used_tokens from UsageUpdate"
+            );
             assert_eq!(usage.input_tokens, 200, "input_tokens from response usage");
             assert_eq!(
                 usage.output_tokens, 300,
@@ -27264,369 +28322,6 @@ mod tests {
             assert!(thread.plan_by_id(&"b".into()).is_none());
             assert_eq!(thread.visible_plan, Some(PlanIdentity::Keyed("a".into())));
         });
-    }
-
-    #[gpui::test]
-    fn test_tool_content_session_references_are_kept_from_v1_and_v2(cx: &mut TestAppContext) {
-        init_test(cx);
-        cx.update(|cx| {
-            let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
-            let meta = acp_v2::Meta::from_iter([("revision".into(), 1.into())]);
-            let mut prepared = PreparedToolCallContent::prepare(
-                vec![acp_v1::ToolCallContent::Session(
-                    acp_v1::SessionReference::new("from-v1").meta(meta.clone()),
-                )],
-                ToolTerminalResolver::registered(&HashMap::default()),
-                cx,
-            )
-            .expect("prepare v1 content");
-            prepared.extend(
-                PreparedToolCallContent::prepare_v2(
-                    vec![acp_v2::ToolCallContent::Session(
-                        acp_v2::SessionReference::new("from-v2"),
-                    )],
-                    ToolTerminalResolver::registered(&HashMap::default()),
-                    cx,
-                )
-                .expect("prepare v2 content"),
-            );
-            let content: Vec<_> = prepared
-                .into_iter()
-                .map(|content| ToolCallContent::from_prepared(content, &languages, cx))
-                .collect();
-            let [
-                ToolCallContent::SessionReference(from_v1),
-                ToolCallContent::SessionReference(from_v2),
-            ] = content.as_slice()
-            else {
-                panic!("expected two session references, got {content:?}");
-            };
-            assert_eq!(
-                from_v1,
-                &acp_v2::SessionReference::new("from-v1").meta(meta)
-            );
-            assert_eq!(from_v2, &acp_v2::SessionReference::new("from-v2"));
-        });
-    }
-
-    /// Session messages take chunks through their own API, which also records participants.
-    fn append_keyed_chunk(
-        thread: &mut AcpThread,
-        kind: MessageKind,
-        chunk: acp_v2::ContentChunk,
-        cx: &mut Context<AcpThread>,
-    ) -> Result<()> {
-        if kind == MessageKind::Session {
-            thread.append_session_message_chunk(
-                acp_v2::SessionMessageChunk::new(chunk.message_id, chunk.content).meta(chunk.meta),
-                cx,
-            )
-        } else {
-            thread.append_message_chunk(kind, chunk, cx)
-        }
-    }
-
-    async fn new_agent_owned_test_thread(
-        cx: &mut TestAppContext,
-    ) -> (Entity<AcpThread>, Rc<StubAgentConnection>) {
-        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
-        let connection = Rc::new(StubAgentConnection::new());
-        let thread = cx.update(|cx| {
-            let action_log = cx.new(|_| ActionLog::new(project.clone()));
-            cx.new(|cx| {
-                AcpThread::new(
-                    Some(acp_v2::SessionId::new("parent")),
-                    None,
-                    None,
-                    connection.clone(),
-                    project,
-                    action_log,
-                    acp_v2::SessionId::new("child"),
-                    watch::Receiver::constant(acp_v2::PromptCapabilities::new()),
-                    cx,
-                )
-                .agent_owned()
-            })
-        });
-        cx.update(|cx| connection.track_session(&thread, cx));
-        (thread, connection)
-    }
-
-    fn idle_with(stop_reason: acp_v2::StopReason) -> acp_v2::StateUpdate {
-        acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new().stop_reason(stop_reason))
-    }
-
-    fn legacy_permission_request(
-        thread: &mut AcpThread,
-        tool_call_id: &str,
-        cx: &mut Context<AcpThread>,
-    ) -> Task<RequestPermissionOutcome> {
-        thread
-            .request_tool_call_authorization(
-                acp_v1::ToolCall::new(acp_v1::ToolCallId::new(tool_call_id), "Edit").into(),
-                PermissionOptions::Flat(vec![acp_v2::PermissionOption::new(
-                    "allow",
-                    "Allow",
-                    acp_v2::PermissionOptionKind::AllowOnce,
-                )]),
-                AuthorizationKind::PermissionGrant,
-                cx,
-            )
-            .expect("permission request")
-    }
-
-    #[gpui::test]
-    async fn test_cancelling_a_subagent_needs_its_parents_permission(cx: &mut TestAppContext) {
-        init_test(cx);
-        let (thread, connection) = new_agent_owned_test_thread(cx).await;
-        thread.update(cx, |thread, cx| {
-            thread
-                .update_session_state(
-                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
-                    cx,
-                )
-                .expect("running");
-        });
-        let refused = thread.update(cx, |thread, cx| thread.cancel(cx));
-        assert!(refused.await.is_err());
-        assert!(connection.take_cancel_calls().is_empty());
-
-        thread.update(cx, |thread, cx| {
-            thread
-                .update_subagent_association(
-                    &acp_v2::SubagentUpdate::new("child").capabilities(
-                        acp_v2::SubagentSessionCapabilities::new()
-                            .cancel(acp_v2::SessionCancelCapabilities::new()),
-                    ),
-                    cx,
-                )
-                .expect("subagent")
-        });
-        // A v1 subagent's permission requests are anchored to its tool calls.
-        let permission = thread.update(cx, |thread, cx| {
-            legacy_permission_request(thread, "edit", cx)
-        });
-        let cancellation = thread.update(cx, |thread, cx| thread.cancel(cx));
-        assert_eq!(
-            connection.take_cancel_calls(),
-            vec![acp_v2::SessionId::new("child")]
-        );
-        thread.read_with(cx, |thread, _| {
-            assert_eq!(thread.pending_permission_requests().count(), 0);
-        });
-        assert!(matches!(
-            permission.await,
-            RequestPermissionOutcome::Cancelled
-        ));
-        thread.update(cx, |thread, cx| {
-            thread
-                .update_session_state(idle_with(acp_v2::StopReason::Cancelled), cx)
-                .expect("idle")
-        });
-        cancellation
-            .await
-            .expect("the subagent confirmed cancellation");
-    }
-
-    #[gpui::test]
-    async fn test_a_cancelled_subagent_releases_its_pending_actions(cx: &mut TestAppContext) {
-        init_test(cx);
-        let (thread, _connection) = new_agent_owned_test_thread(cx).await;
-        let running = || acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new());
-        thread.update(cx, |thread, cx| {
-            thread.update_session_state(running(), cx).expect("running");
-        });
-        let (generic, legacy, elicitation) = thread.update(cx, |thread, cx| {
-            let request = test_generic_permission_request(thread, "allow");
-            let (_, generic) = thread.request_permission(request, cx).expect("request");
-            let legacy = legacy_permission_request(thread, "edit", cx);
-            let session_id = thread.session_id().clone();
-            let elicitation = thread
-                .request_elicitation(
-                    acp_v2::CreateElicitationRequest::new(
-                        acp_v2::ElicitationFormMode::new(
-                            acp_v2::ElicitationSessionScope::new(session_id),
-                            acp_v2::ElicitationSchema::new().string("name", true),
-                        ),
-                        "Provide a name",
-                    ),
-                    cx,
-                )
-                .expect("elicitation");
-            (generic, legacy, elicitation)
-        });
-
-        // Work that ends normally may leave background requests that still apply.
-        thread.update(cx, |thread, cx| {
-            thread
-                .update_session_state(idle_with(acp_v2::StopReason::EndTurn), cx)
-                .expect("idle");
-            assert_eq!(thread.pending_permission_requests().count(), 2);
-            thread.update_session_state(running(), cx).expect("running");
-        });
-
-        // Zed did not cancel this subagent: its work stopped with an ancestor's.
-        thread.update(cx, |thread, cx| {
-            thread
-                .update_session_state(idle_with(acp_v2::StopReason::Cancelled), cx)
-                .expect("idle");
-            assert_eq!(thread.pending_permission_requests().count(), 0);
-            let (_, tool_call) = thread
-                .tool_call(&acp_v2::ToolCallId::new("edit"))
-                .expect("tool call");
-            assert_eq!(tool_call.status(), ToolCallStatus::Canceled);
-            let elicitation_id = thread
-                .entries()
-                .iter()
-                .find_map(|entry| match entry {
-                    AgentThreadEntry::Elicitation(id) => Some(id.clone()),
-                    _ => None,
-                })
-                .expect("elicitation entry");
-            let (_, elicitation) = thread.elicitation(&elicitation_id).expect("elicitation");
-            assert!(matches!(elicitation.status, ElicitationStatus::Canceled));
-        });
-        assert_eq!(
-            generic.await,
-            acp_v2::RequestPermissionOutcome::Cancelled(Default::default())
-        );
-        assert!(matches!(legacy.await, RequestPermissionOutcome::Cancelled));
-        assert!(matches!(
-            elicitation.await.action,
-            acp_v2::ElicitationAction::Cancel
-        ));
-    }
-
-    #[gpui::test]
-    async fn test_agent_owned_sessions_report_activity_without_accepting_prompts(
-        cx: &mut TestAppContext,
-    ) {
-        init_test(cx);
-        let (thread, _connection) = new_agent_owned_test_thread(cx).await;
-        thread.update(cx, |thread, cx| {
-            assert!(thread.uses_reported_activity());
-            assert_eq!(
-                thread.foreground_activity(),
-                ForegroundActivity::Unconfirmed
-            );
-            assert!(!thread.can_retry(cx));
-            thread
-                .update_session_state(
-                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
-                    cx,
-                )
-                .expect("agent-owned sessions accept reported state");
-            assert_eq!(thread.status(), ThreadStatus::Generating);
-        });
-
-        let submission = thread.update(cx, |thread, cx| thread.send(vec!["prompt".into()], cx));
-        let submission_id = submission.id;
-        cx.run_until_parked();
-        assert!(submission.await.is_err());
-        thread.read_with(cx, |thread, _| {
-            assert!(matches!(
-                thread
-                    .submission(submission_id)
-                    .expect("rejected prompt")
-                    .state,
-                SubmissionState::Failed(_)
-            ));
-        });
-
-        let retry = thread.update(cx, |thread, cx| thread.retry(cx));
-        cx.run_until_parked();
-        assert!(retry.await.is_err());
-        thread.read_with(cx, |thread, _| {
-            assert!(thread.entries().is_empty());
-            assert!(thread.running_turn.is_none());
-            assert_eq!(thread.foreground_activity(), ForegroundActivity::Running);
-            assert_eq!(thread.activity_generation(), 1);
-        });
-    }
-
-    #[gpui::test]
-    async fn test_unknown_activity_is_unconfirmed_without_ending_work(cx: &mut TestAppContext) {
-        init_test(cx);
-        let (thread, _) = new_receipt_test_thread(cx).await;
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let _subscription = cx.update(|cx| {
-            cx.subscribe(&thread, {
-                let events = events.clone();
-                move |_, event, _| match event {
-                    AcpThreadEvent::Stopped {
-                        activity_generation,
-                        stop_reason,
-                        ..
-                    } => events.borrow_mut().push(format!(
-                        "stopped {activity_generation} {}",
-                        matches!(stop_reason, Some(acp_v2::StopReason::Error(_)))
-                    )),
-                    AcpThreadEvent::ActivityConfirmedIdle => {
-                        events.borrow_mut().push("confirmed idle".to_string())
-                    }
-                    _ => {}
-                }
-            })
-        });
-        let running = || acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new());
-        let unknown = || acp_v2::StateUpdate::Unknown(acp_v2::UnknownStateUpdate::new());
-
-        thread.update(cx, |thread, cx| {
-            thread.update_session_state(running(), cx).expect("running");
-        });
-        cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
-
-        thread.update(cx, |thread, cx| {
-            thread.update_session_state(unknown(), cx).expect("unknown");
-            assert_eq!(thread.foreground_activity(), ForegroundActivity::Unknown);
-            assert_eq!(thread.status(), ThreadStatus::Unconfirmed);
-            assert!(!thread.is_waiting_for_confirmation());
-        });
-        cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
-
-        thread.update(cx, |thread, cx| {
-            thread
-                .update_session_state(running(), cx)
-                .expect("running again");
-            assert_eq!(
-                thread.activity_generation(),
-                1,
-                "unknown must not end the work that was in progress"
-            );
-            thread
-                .update_session_state(unknown(), cx)
-                .expect("unknown again");
-            thread
-                .update_session_state(
-                    acp_v2::StateUpdate::Idle(
-                        acp_v2::IdleStateUpdate::new()
-                            .stop_reason(acp_v2::StopReason::Error(acp_v2::ErrorStopReason::new())),
-                    ),
-                    cx,
-                )
-                .expect("failed idle");
-            assert!(thread.had_error());
-        });
-        cx.run_until_parked();
-        assert_eq!(*events.borrow(), ["stopped 1 true"]);
-
-        events.borrow_mut().clear();
-        thread.update(cx, |thread, cx| {
-            thread
-                .update_session_state(unknown(), cx)
-                .expect("unknown while idle");
-            thread
-                .update_session_state(
-                    acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new()),
-                    cx,
-                )
-                .expect("idle");
-            assert_eq!(thread.activity_generation(), 1);
-        });
-        cx.run_until_parked();
-        assert_eq!(*events.borrow(), ["confirmed idle"]);
     }
 
     #[gpui::test]

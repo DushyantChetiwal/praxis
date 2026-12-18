@@ -104,6 +104,9 @@ struct Args {
     )]
     #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
     user_data_dir: Option<String>,
+    /// Use a named profile with its own settings, credentials, threads, and remote pairing.
+    #[arg(long, value_name = "NAME")]
+    profile: Option<String>,
     /// The paths to open in Zed (space-separated).
     ///
     /// Use `path:line:column` syntax to open a file at the given line and column.
@@ -460,6 +463,9 @@ fn parse_path_in_wsl(source: &str, wsl: &str) -> Result<String> {
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    sandbox::run_windows_sandbox_launcher_if_invoked();
+
     if let Err(error) = run() {
         eprintln!("error: {error:#}");
         std::process::exit(1);
@@ -508,7 +514,37 @@ fn run() -> Result<()> {
     // The same rule as the app itself: a build that is not the released one keeps
     // its own directories. This has to agree with the app, because the socket the
     // CLI talks to it over lives in that directory.
-    let user_data_dir = args.user_data_dir.clone();
+    let profile = args
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty())
+        .map(str::to_owned);
+    if let Some(profile) = profile.as_deref()
+        && !paths::is_valid_profile_name(profile)
+    {
+        anyhow::bail!("Invalid profile name {profile:?}: use letters, digits, '-', '_' or '.'");
+    }
+    paths::set_profile(profile.clone());
+    let user_data_dir = if let Some(dir) = args.user_data_dir.clone() {
+        Some(dir)
+    } else if let Some(profile) = profile.as_deref() {
+        let app_name =
+            if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
+                release_channel::RELEASE_CHANNEL.display_name()
+            } else {
+                paths::APP_NAME
+            };
+        let base = paths::platform_data_dir_for(app_name);
+        paths::set_base_data_dir(base.clone());
+        Some(
+            paths::profile_data_dir(&base, profile)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    } else {
+        None
+    };
     if let Some(dir) = &user_data_dir {
         paths::set_custom_data_dir(dir);
     } else if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
@@ -730,6 +766,35 @@ fn run() -> Result<()> {
         args.dev_server_token.is_none(),
         "Dev servers were removed in v0.157.x please upgrade to SSH remoting: https://zed.dev/docs/remote-development"
     );
+
+    // Route folders assigned to another profile to that profile's process.
+    let current_profile = paths::profile()
+        .unwrap_or(paths::DEFAULT_PROFILE)
+        .to_owned();
+    let registry = paths::ProfilesRegistry::load();
+    let mut routed = false;
+    let mut remaining_paths = Vec::new();
+    for path in paths {
+        let folder = Path::new(&path);
+        if folder.is_dir()
+            && let Some(profile) = registry.profile_for_folder(folder)
+            && profile != current_profile.as_str()
+        {
+            let mut command = std::process::Command::new(app.path());
+            if profile != paths::DEFAULT_PROFILE {
+                command.arg("--profile").arg(profile);
+            }
+            command.arg(&path);
+            command.spawn()?;
+            routed = true;
+        } else {
+            remaining_paths.push(path);
+        }
+    }
+    paths = remaining_paths;
+    if routed && paths.is_empty() && urls.is_empty() && diff_paths.is_empty() {
+        return Ok(());
+    }
 
     rayon::ThreadPoolBuilder::new()
         .num_threads(4)
@@ -957,11 +1022,9 @@ mod linux {
         env,
         ffi::OsString,
         io,
-        os::unix::net::{SocketAddr, UnixDatagram},
+        os::unix::net::UnixDatagram,
         path::{Path, PathBuf},
         process::{self, ExitStatus},
-        thread,
-        time::Duration,
     };
 
     use anyhow::{Context as _, anyhow};
@@ -1109,20 +1172,6 @@ mod linux {
                 Err(_) => Err(anyhow!(io::Error::last_os_error())),
             }
         }
-
-        fn wait_for_socket(
-            &self,
-            sock_addr: &SocketAddr,
-            sock: &mut UnixDatagram,
-        ) -> Result<(), std::io::Error> {
-            for _ in 0..100 {
-                thread::sleep(Duration::from_millis(10));
-                if sock.connect_addr(sock_addr).is_ok() {
-                    return Ok(());
-                }
-            }
-            sock.connect_addr(sock_addr)
-        }
     }
 }
 
@@ -1267,13 +1316,15 @@ mod flatpak {
 mod windows {
     use anyhow::Context;
     use release_channel::app_identifier;
+    use util::ResultExt as _;
     use windows::{
         Win32::{
             Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_WRITE, GetLastError},
             Storage::FileSystem::{
                 CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, OPEN_EXISTING, WriteFile,
             },
-            System::Threading::CreateMutexW,
+            System::{Pipes::GetNamedPipeServerProcessId, Threading::CreateMutexW},
+            UI::WindowsAndMessaging::AllowSetForegroundWindow,
         },
         core::HSTRING,
     };
@@ -1283,12 +1334,19 @@ mod windows {
     use std::path::{Path, PathBuf};
     use std::process::{ExitStatus, Stdio};
 
+    fn instance_key() -> String {
+        match paths::profile() {
+            Some(profile) => format!("{}-profile-{}", app_identifier(), profile),
+            None => app_identifier().to_string(),
+        }
+    }
+
     fn check_single_instance() -> bool {
         let mutex = unsafe {
             CreateMutexW(
                 None,
                 false,
-                &HSTRING::from(format!("{}-Instance-Mutex", app_identifier())),
+                &HSTRING::from(format!("{}-Instance-Mutex", instance_key())),
             )
             .expect("Unable to create instance sync event")
         };
@@ -1339,11 +1397,12 @@ mod windows {
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
-                cmd.spawn()?;
+                let child = cmd.spawn()?;
+                unsafe { AllowSetForegroundWindow(child.id()) }.log_err();
             } else {
                 unsafe {
                     let pipe = CreateFileW(
-                        &HSTRING::from(format!("\\\\.\\pipe\\{}-Named-Pipe", app_identifier())),
+                        &HSTRING::from(format!("\\\\.\\pipe\\{}-Named-Pipe", instance_key())),
                         GENERIC_WRITE.0,
                         FILE_SHARE_MODE::default(),
                         None,
@@ -1351,6 +1410,13 @@ mod windows {
                         FILE_FLAGS_AND_ATTRIBUTES::default(),
                         None,
                     )?;
+                    let mut server_process_id = 0;
+                    if GetNamedPipeServerProcessId(pipe, &mut server_process_id)
+                        .log_err()
+                        .is_some()
+                    {
+                        AllowSetForegroundWindow(server_process_id).log_err();
+                    }
                     let message = ipc_url.as_bytes();
                     let mut bytes_written = 0;
                     WriteFile(pipe, Some(message), Some(&mut bytes_written), None)?;

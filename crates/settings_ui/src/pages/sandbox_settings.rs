@@ -183,21 +183,6 @@ pub(crate) fn render_sandbox_settings_page(
                         },
                     )
                     .tab_index(0),
-                )
-                .child(
-                    SwitchField::new(
-                        "sandbox-warn-ntfs-grants",
-                        Some("Warn About Windows-Drive Grants"),
-                        Some(
-                            "Windows only: warn when a sandbox grant targets a file on a Windows drive (accessed inside WSL via DrvFs). Such grants are enforced through a translated path and their sandbox-integrity guarantees are weaker than files on the Linux distro's own filesystem."
-                                .into(),
-                        ),
-                        permissions.warn_ntfs_grants,
-                        move |state, _window, cx| {
-                            set_warn_ntfs_grants(*state == ToggleState::Selected, cx);
-                        },
-                    )
-                    .tab_index(0),
                 ),
         )
         )
@@ -485,12 +470,6 @@ fn set_allow_fs_write_all(value: bool, cx: &mut App) {
 fn set_warn_confusable_unicode(value: bool, cx: &mut App) {
     update_sandbox_permissions(cx, move |permissions| {
         permissions.warn_confusable_unicode = Some(value);
-    });
-}
-
-fn set_warn_ntfs_grants(value: bool, cx: &mut App) {
-    update_sandbox_permissions(cx, move |permissions| {
-        permissions.warn_ntfs_grants = Some(value);
     });
 }
 

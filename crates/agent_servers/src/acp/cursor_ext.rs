@@ -450,7 +450,7 @@ fn cursor_plan_response(response: acp_v2::CreateElicitationResponse) -> CursorCr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use agent_client_protocol::schema::IndexMap;
 
     fn question_request() -> CursorAskQuestionRequest {
         serde_json::from_value(serde_json::json!({
@@ -488,7 +488,7 @@ mod tests {
                 content
                     .iter()
                     .map(|(name, value)| (name.to_string(), value.clone()))
-                    .collect::<BTreeMap<_, _>>(),
+                    .collect::<IndexMap<_, _>>(),
             ),
         ))
     }
