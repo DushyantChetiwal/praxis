@@ -1478,6 +1478,7 @@ mod tests {
         settings.add_sandbox_write_path(GrantedWritePathContent {
             requested: PathBuf::from("/tmp/build"),
             resolved: None,
+            on_windows_fs: false,
         });
 
         let sandbox_permissions = settings.sandbox_permissions.as_ref().unwrap();
@@ -1503,6 +1504,7 @@ mod tests {
             &[GrantedWritePathContent {
                 requested: PathBuf::from("/tmp/build"),
                 resolved: None,
+                on_windows_fs: false,
             }]
         );
     }
@@ -1514,14 +1516,17 @@ mod tests {
         settings.add_sandbox_write_path(GrantedWritePathContent {
             requested: PathBuf::from("/tmp/build/cache"),
             resolved: None,
+            on_windows_fs: false,
         });
         settings.add_sandbox_write_path(GrantedWritePathContent {
             requested: PathBuf::from("/tmp/build"),
             resolved: None,
+            on_windows_fs: false,
         });
         settings.add_sandbox_write_path(GrantedWritePathContent {
             requested: PathBuf::from("/tmp/build/output"),
             resolved: None,
+            on_windows_fs: false,
         });
 
         let write_paths = settings
@@ -1538,6 +1543,7 @@ mod tests {
             &[GrantedWritePathContent {
                 requested: PathBuf::from("/tmp/build"),
                 resolved: None,
+                on_windows_fs: false,
             }]
         );
     }
@@ -1551,6 +1557,7 @@ mod tests {
             GrantedWritePathContent {
                 requested: PathBuf::from("/tmp/x"),
                 resolved: None,
+                on_windows_fs: false,
             }
         );
 
@@ -1563,6 +1570,7 @@ mod tests {
             GrantedWritePathContent {
                 requested: PathBuf::from("/tmp/x"),
                 resolved: Some(PathBuf::from("/tmp/real")),
+                on_windows_fs: false,
             }
         );
 
@@ -1574,6 +1582,7 @@ mod tests {
             GrantedWritePathContent {
                 requested: PathBuf::from("/tmp/x"),
                 resolved: None,
+                on_windows_fs: false,
             }
         );
     }
@@ -1585,6 +1594,7 @@ mod tests {
         let bare = GrantedWritePathContent {
             requested: PathBuf::from("/tmp/x"),
             resolved: None,
+            on_windows_fs: false,
         };
         assert_eq!(
             serde_json::to_value(&bare).unwrap(),
@@ -1595,6 +1605,7 @@ mod tests {
         let resolved = GrantedWritePathContent {
             requested: PathBuf::from("/tmp/x"),
             resolved: Some(PathBuf::from("/tmp/real")),
+            on_windows_fs: false,
         };
         assert_eq!(
             serde_json::to_value(&resolved).unwrap(),
