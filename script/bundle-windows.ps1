@@ -486,7 +486,6 @@ function InvokeBundlePipeline {
     }
     ZipZedAndItsFriendsDebug
     if ($buildDesktop) {
-        DownloadAMDGpuServices
         DownloadConpty
         CollectFiles
         StageLinuxRemoteServer

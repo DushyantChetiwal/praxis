@@ -42,6 +42,17 @@ function AssertEqual($Actual, $Expected, [string]$Message) {
     }
 }
 
+foreach ($step in @(
+    'CheckEnvironmentVariables', 'PrepareForBundle', 'GenerateLicenses',
+    'BuildZedAndItsFriends', 'BuildRemoteServer', 'MakeAppx', 'SignZedAndItsFriends',
+    'ZipZedAndItsFriendsDebug', 'DownloadConpty', 'CollectFiles', 'StageLinuxRemoteServer',
+    'BuildInstaller', 'UploadToSentry'
+)) {
+    if (-not $bundleFunctionBodies.ContainsKey($step)) {
+        throw "Pipeline step $step is mocked by the test but not defined in bundle-windows.ps1"
+    }
+}
+
 $environmentNames = @(
     'CI', 'ZED_WORKSPACE', 'RELEASE_VERSION', 'ZED_RELEASE_CHANNEL', 'RELEASE_CHANNEL',
     'SENTRY_AUTH_TOKEN', 'ENDPOINT', 'ACCOUNT_NAME', 'CERT_PROFILE_NAME', 'FILE_DIGEST',
@@ -74,7 +85,7 @@ try {
             $pipelineSteps = @(
                 'CheckEnvironmentVariables', 'PrepareForBundle', 'GenerateLicenses',
                 'BuildZedAndItsFriends', 'BuildRemoteServer', 'MakeAppx', 'SignZedAndItsFriends',
-                'ZipZedAndItsFriendsDebug', 'DownloadAMDGpuServices', 'DownloadConpty',
+                'ZipZedAndItsFriendsDebug', 'DownloadConpty',
                 'CollectFiles', 'StageLinuxRemoteServer', 'BuildInstaller', 'UploadToSentry'
             )
             foreach ($step in $pipelineSteps) {
@@ -88,7 +99,7 @@ try {
             if ($case.Desktop) { $expected += 'SignZedAndItsFriends' }
             $expected += 'ZipZedAndItsFriendsDebug'
             if ($case.Desktop) {
-                $expected += @('DownloadAMDGpuServices', 'DownloadConpty', 'CollectFiles', 'StageLinuxRemoteServer', 'BuildInstaller')
+                $expected += @('DownloadConpty', 'CollectFiles', 'StageLinuxRemoteServer', 'BuildInstaller')
             } else {
                 AssertEqual $script:buildSuccess $true 'Remote-only completes without an installer'
             }
@@ -116,7 +127,7 @@ try {
                 $pipelineSteps = @(
                     'CheckEnvironmentVariables', 'PrepareForBundle', 'GenerateLicenses',
                     'BuildZedAndItsFriends', 'BuildRemoteServer', 'MakeAppx', 'SignZedAndItsFriends',
-                    'ZipZedAndItsFriendsDebug', 'DownloadAMDGpuServices', 'DownloadConpty',
+                    'ZipZedAndItsFriendsDebug', 'DownloadConpty',
                     'CollectFiles', 'StageLinuxRemoteServer', 'BuildInstaller', 'UploadToSentry'
                 )
                 foreach ($step in $pipelineSteps) {
@@ -128,7 +139,7 @@ try {
                 AssertEqual $steps @(
                     'CheckEnvironmentVariables', 'PrepareForBundle', 'GenerateLicenses',
                     'BuildZedAndItsFriends', 'MakeAppx', 'SignZedAndItsFriends',
-                    'ZipZedAndItsFriendsDebug', 'DownloadAMDGpuServices', 'DownloadConpty',
+                    'ZipZedAndItsFriendsDebug', 'DownloadConpty',
                     'CollectFiles', 'StageLinuxRemoteServer', 'BuildInstaller', 'UploadToSentry'
                 ) 'Desktop with explorer command packages the appx before signing'
             }
