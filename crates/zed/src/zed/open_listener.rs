@@ -655,7 +655,8 @@ pub async fn handle_cli_request(
                 return;
             }
 
-            let paths = cx.update(|cx| workspace::route_path_strings_to_assigned_profiles(paths, cx));
+            let paths =
+                cx.update(|cx| workspace::route_path_strings_to_assigned_profiles(paths, cx));
             if paths.is_empty() && diff_paths.is_empty() {
                 responses.send(CliResponse::Exit { status: 0 }).log_err();
                 return;
