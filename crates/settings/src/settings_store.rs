@@ -418,16 +418,10 @@ impl SettingsStore {
         let user_settings_path = paths::active_settings_file();
         let global_settings_path = paths::active_global_settings_file();
         self._settings_files_watcher = Some(cx.spawn(async move |cx| {
-            let (mut user_settings_file_rx, user_settings_watcher) = crate::watch_config_file(
-                cx.background_executor(),
-                fs.clone(),
-                user_settings_path,
-            );
-            let (mut global_settings_file_rx, global_settings_watcher) = crate::watch_config_file(
-                cx.background_executor(),
-                fs,
-                global_settings_path,
-            );
+            let (mut user_settings_file_rx, user_settings_watcher) =
+                crate::watch_config_file(cx.background_executor(), fs.clone(), user_settings_path);
+            let (mut global_settings_file_rx, global_settings_watcher) =
+                crate::watch_config_file(cx.background_executor(), fs, global_settings_path);
             let _user_settings_watcher = user_settings_watcher;
             let _global_settings_watcher = global_settings_watcher;
 

@@ -278,9 +278,7 @@ pub fn resolve_profile(
             } else {
                 ProfilesRegistry::load_from(base)
                     .default_profile
-                    .filter(|profile| {
-                        is_valid_profile_name(profile) && profile != DEFAULT_PROFILE
-                    })
+                    .filter(|profile| is_valid_profile_name(profile) && profile != DEFAULT_PROFILE)
             }
         })
 }
@@ -843,10 +841,8 @@ mod tests {
     use super::*;
 
     fn temp_base(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "praxis-paths-test-{name}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("praxis-paths-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

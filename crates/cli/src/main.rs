@@ -514,12 +514,11 @@ fn run() -> Result<()> {
     // The same rule as the app itself: a build that is not the released one keeps
     // its own directories. This has to agree with the app, because the socket the
     // CLI talks to it over lives in that directory.
-    let app_name =
-        if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
-            release_channel::RELEASE_CHANNEL.display_name()
-        } else {
-            paths::APP_NAME
-        };
+    let app_name = if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
+        release_channel::RELEASE_CHANNEL.display_name()
+    } else {
+        paths::APP_NAME
+    };
     let base = paths::platform_data_dir_for(app_name);
     let profile = paths::resolve_profile(
         args.profile.as_deref(),

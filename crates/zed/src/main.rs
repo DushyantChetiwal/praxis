@@ -251,12 +251,11 @@ fn main() {
     // forked build shares settings, logs and the thread database with an
     // installed stable Zed, and saving a thread here rewrites one there.
     let headless = headless_requested(args.headless);
-    let app_name =
-        if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
-            release_channel::RELEASE_CHANNEL.display_name()
-        } else {
-            paths::APP_NAME
-        };
+    let app_name = if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
+        release_channel::RELEASE_CHANNEL.display_name()
+    } else {
+        paths::APP_NAME
+    };
     let base = paths::platform_data_dir_for(app_name);
     let explicit_profile = args
         .profile
