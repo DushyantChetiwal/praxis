@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 
@@ -60,25 +59,21 @@ fn new(cx: &App) -> Arc<dyn CredentialsProvider> {
     } else {
         Arc::new(KeychainCredentialsProvider)
     };
-    match paths::profile() {
-        Some(profile) => Arc::new(ProfileScopedCredentialsProvider {
-            profile: profile.to_owned(),
-            inner: provider,
-        }) as Arc<dyn CredentialsProvider>,
-        None => provider,
-    }
+    Arc::new(ProfileScopedCredentialsProvider { inner: provider }) as Arc<dyn CredentialsProvider>
 }
 
 /// Prefixes every credential key with the active profile so two profiles never
 /// read or overwrite each other's keys, even when they share a provider URL.
 struct ProfileScopedCredentialsProvider {
-    profile: String,
     inner: Arc<dyn CredentialsProvider>,
 }
 
 impl ProfileScopedCredentialsProvider {
     fn scoped_url(&self, url: &str) -> String {
-        format!("profile:{}|{}", self.profile, url)
+        match paths::profile() {
+            Some(profile) => format!("profile:{profile}|{url}"),
+            None => url.to_owned(),
+        }
     }
 }
 
@@ -174,27 +169,31 @@ impl CredentialsProvider for KeychainCredentialsProvider {
 ///
 /// Its existence is purely to work around the annoyance of having to constantly
 /// re-allow access to the system keychain when developing Zed.
-struct DevelopmentCredentialsProvider {
-    path: PathBuf,
-}
+struct DevelopmentCredentialsProvider;
 
 impl DevelopmentCredentialsProvider {
     fn new() -> Self {
-        let path = paths::config_dir().join("development_credentials");
+        Self
+    }
 
-        Self { path }
+    fn path(&self) -> std::path::PathBuf {
+        paths::active_credentials_file()
     }
 
     fn load_credentials(&self) -> Result<HashMap<String, (String, Vec<u8>)>> {
-        let json = std::fs::read(&self.path)?;
+        let json = std::fs::read(self.path())?;
         let credentials: HashMap<String, (String, Vec<u8>)> = serde_json::from_slice(&json)?;
 
         Ok(credentials)
     }
 
     fn save_credentials(&self, credentials: &HashMap<String, (String, Vec<u8>)>) -> Result<()> {
+        let path = self.path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let json = serde_json::to_string(credentials)?;
-        std::fs::write(&self.path, json)?;
+        std::fs::write(path, json)?;
 
         Ok(())
     }

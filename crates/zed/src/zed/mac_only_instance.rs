@@ -37,16 +37,6 @@ fn address() -> SocketAddr {
         ReleaseChannel::Stable => PRAXIS_BASE_PORT + (2 * USER_BLOCK),
         ReleaseChannel::Nightly => PRAXIS_BASE_PORT + (3 * USER_BLOCK),
     };
-    // Profiles get their own port inside the channel's block so two profiles can
-    // run at the same time.
-    let profile_offset = paths::profile()
-        .map(|profile| {
-            profile.bytes().fold(0u32, |hash, byte| {
-                hash.wrapping_mul(31).wrapping_add(u32::from(byte))
-            }) % u32::from(USER_BLOCK)
-        })
-        .unwrap_or(0) as u16;
-    let port = port + profile_offset;
     let uid = getuid().as_raw();
     // Ensure that the user ID is not too large to avoid overflow when
     // calculating the port number. This seems unlikely but it doesn't
