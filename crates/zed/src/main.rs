@@ -251,24 +251,35 @@ fn main() {
     // forked build shares settings, logs and the thread database with an
     // installed stable Zed, and saving a thread here rewrites one there.
     let headless = headless_requested(args.headless);
-    let profile = args
+    let app_name = if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
+        release_channel::RELEASE_CHANNEL.display_name()
+    } else {
+        paths::APP_NAME
+    };
+    let base = paths::platform_data_dir_for(app_name);
+    let explicit_profile = args
         .profile
         .as_deref()
         .map(str::trim)
         .filter(|profile| !profile.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            args.user_data_dir
-                .as_deref()
-                .and_then(|dir| paths::profile_from_data_dir(std::path::Path::new(dir)))
-        });
+        .map(str::to_owned);
+    let profile = paths::resolve_profile(
+        explicit_profile.as_deref(),
+        args.user_data_dir.as_deref().map(std::path::Path::new),
+        &base,
+    );
     if let Some(profile) = profile.as_deref()
         && !paths::is_valid_profile_name(profile)
     {
         eprintln!("Invalid profile name {profile:?}: use letters, digits, '-', '_' or '.'");
         process::exit(1);
     }
-    paths::set_profile(profile.clone());
+    // `--profile default` selects the implicit default profile.
+    let effective_profile = profile
+        .as_deref()
+        .filter(|profile| *profile != paths::DEFAULT_PROFILE)
+        .map(str::to_owned);
+    paths::set_profile(effective_profile);
     if let Some(dir) = args.user_data_dir.as_deref() {
         let dir = std::path::Path::new(dir);
         if dir
@@ -280,6 +291,8 @@ fn main() {
         {
             paths::set_base_data_dir(base.to_path_buf());
         }
+    } else {
+        paths::set_base_data_dir(base);
     }
     let mut restart_arguments = if let Some(directory) = args.user_data_dir.as_deref() {
         let directory = paths::set_custom_data_dir(directory);
@@ -287,28 +300,16 @@ fn main() {
             std::ffi::OsString::from("--user-data-dir"),
             directory.as_os_str().to_owned(),
         ]
-    } else if let Some(profile) = profile.as_deref() {
-        let app_name =
-            if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
-                release_channel::RELEASE_CHANNEL.display_name()
-            } else {
-                paths::APP_NAME
-            };
-        let base = paths::platform_data_dir_for(app_name);
-        paths::set_base_data_dir(base.clone());
-        let directory = paths::profile_data_dir(&base, profile);
-        let directory = paths::set_custom_data_dir(directory.to_string_lossy().as_ref());
-        vec![
-            std::ffi::OsString::from("--profile"),
-            std::ffi::OsString::from(profile),
-        ]
     } else {
         if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
             paths::set_data_dir_for_app(release_channel::RELEASE_CHANNEL.display_name());
         }
         Vec::new()
     };
-    if let Some(profile) = profile.as_deref()
+    if let Some(profile) = explicit_profile.as_deref() {
+        restart_arguments.push(std::ffi::OsString::from("--profile"));
+        restart_arguments.push(std::ffi::OsString::from(profile));
+    } else if let Some(profile) = profile.as_deref()
         && args.user_data_dir.is_some()
     {
         restart_arguments.push(std::ffi::OsString::from("--profile"));

@@ -248,7 +248,7 @@ pub fn init(cx: &mut App) {
     .on_action(|&zed_actions::OpenKeymapFile, cx| {
         with_active_or_new_workspace(cx, |_, window, cx| {
             open_settings_file(
-                paths::keymap_file(),
+                paths::keymap_file().clone(),
                 || settings::initial_keymap_content().as_ref().into(),
                 window,
                 cx,
@@ -258,7 +258,7 @@ pub fn init(cx: &mut App) {
     .on_action(|_: &OpenSettingsFile, cx| {
         with_active_or_new_workspace(cx, |_, window, cx| {
             open_settings_file(
-                paths::settings_file(),
+                paths::active_settings_file(),
                 || settings::initial_user_settings_content().as_ref().into(),
                 window,
                 cx,
@@ -273,7 +273,7 @@ pub fn init(cx: &mut App) {
     .on_action(|_: &OpenTasks, cx| {
         with_active_or_new_workspace(cx, |_, window, cx| {
             open_settings_file(
-                paths::tasks_file(),
+                paths::tasks_file().clone(),
                 || settings::initial_tasks_content().as_ref().into(),
                 window,
                 cx,
@@ -283,7 +283,7 @@ pub fn init(cx: &mut App) {
     .on_action(|_: &OpenDebugTasks, cx| {
         with_active_or_new_workspace(cx, |_, window, cx| {
             open_settings_file(
-                paths::debug_scenarios_file(),
+                paths::debug_scenarios_file().clone(),
                 || settings::initial_debug_tasks_content().as_ref().into(),
                 window,
                 cx,
@@ -2759,7 +2759,7 @@ fn open_bundled_file(
 }
 
 fn open_settings_file(
-    abs_path: &'static Path,
+    abs_path: PathBuf,
     default_content: impl FnOnce() -> Rope + Send + 'static,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -2769,11 +2769,15 @@ fn open_settings_file(
             .update_in(cx, |workspace, window, cx| {
                 workspace.with_local_or_wsl_workspace(window, cx, move |workspace, window, cx| {
                     let project = workspace.project().clone();
+                    let config_dir = abs_path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| paths::config_dir().clone());
 
                     cx.spawn_in(window, async move |workspace, cx| {
                         let config_dir = project
                             .update(cx, |project, cx| {
-                                project.try_windows_path_to_wsl(paths::config_dir().as_path(), cx)
+                                project.try_windows_path_to_wsl(&config_dir, cx)
                             })
                             .await?;
                         // Set up a dedicated worktree for settings, since
@@ -9017,6 +9021,7 @@ mod tests {
             open_behavior,
             env,
             user_data_dir: None,
+            profile: None,
             dev_container: false,
             cwd: None,
         }

@@ -63,9 +63,9 @@ use gpui::{
     Bounds, ClipboardItem, Context, Corners, CursorStyle, Decorations, DragMoveEvent, Entity,
     EntityId, EventEmitter, FocusHandle, Focusable, Global, HitboxBehavior, Hsla, KeyContext,
     Keystroke, ManagedView, MouseButton, PathPromptOptions, Point, PromptLevel, Render, ResizeEdge,
-    Size, Stateful, Subscription, SystemWindowTabController, Task, TaskExt, Tiling, WeakEntity,
-    WindowBounds, WindowHandle, WindowId, WindowOptions, actions, canvas, point, relative, size,
-    transparent_black,
+    Size, Stateful, Subscription, SystemWindowTabController, Task, TaskExt, Tiling, UpdateGlobal,
+    WeakEntity, WindowBounds, WindowHandle, WindowId, WindowOptions, actions, canvas, point,
+    relative, size, transparent_black,
 };
 pub use history_manager::*;
 use invalid_item_view::InvalidItemView;
@@ -75,6 +75,7 @@ pub use item::{
 };
 use itertools::Itertools;
 use language::{Buffer, LanguageRegistry, Rope, language_settings::all_language_settings};
+use language_model::LanguageModelRegistry;
 use managed_resources::ResourcePermission;
 use managed_resources::{ManagedResourceStore, ResourcePermissions, StateUpdated};
 pub use modal_layer::*;
@@ -115,8 +116,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use session::AppSession;
 use settings::{
-    CenteredPaddingSettings, DefaultOpenBehavior, Settings, SettingsLocation, SettingsStore,
-    update_settings_file,
+    CenteredPaddingSettings, DefaultOpenBehavior, Settings, SettingsFile, SettingsLocation,
+    SettingsStore, update_settings_file,
 };
 
 use sqlez::{
@@ -972,7 +973,9 @@ pub fn prompt_for_open_path_and_open(
         else {
             return;
         };
-        let paths = route_paths_to_assigned_profiles(paths);
+        let paths = cx
+            .update(|_window, cx| route_paths_to_assigned_profiles(paths, cx))
+            .unwrap_or_default();
         if paths.is_empty() {
             return;
         }
@@ -7266,7 +7269,7 @@ impl Workspace {
 
         if let Some(profile) = paths::profile() {
             title.push_str(" — ");
-            title.push_str(profile);
+            title.push_str(&profile);
         }
 
         let document_path = active_project_path
@@ -12216,50 +12219,71 @@ pub fn open_workspace_by_id(
     })
 }
 
-/// Opens a new Praxis window in `profile`, optionally at `folder`.
+/// Switches the active profile in place, remembering the choice and reloading
+/// the profile's settings and credentials.
 ///
-/// The default profile runs without `--profile`, matching a normal launch.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "spawning a new profile process does not wait for it"
-)]
-pub fn open_profile_process(profile: &str, folder: Option<&Path>) -> std::io::Result<()> {
-    let executable = std::env::current_exe()?;
-    let mut command = std::process::Command::new(executable);
-    if profile != paths::DEFAULT_PROFILE {
-        command.arg("--profile").arg(profile);
+/// The window, its open folders, and its chats stay as they are; only the
+/// profile's settings and credentials are swapped.
+pub fn switch_profile(profile: &str, cx: &mut App) {
+    let profile = profile.trim();
+    if !paths::is_valid_profile_name(profile) {
+        return;
     }
-    if let Some(folder) = folder {
-        command.arg(folder);
+    let effective = if profile == paths::DEFAULT_PROFILE {
+        None
+    } else {
+        Some(profile.to_owned())
+    };
+    paths::set_profile(effective);
+
+    let mut registry = paths::ProfilesRegistry::load();
+    registry.set_default_profile(profile);
+    registry.save().log_err();
+
+    let fs = AppState::try_global(cx).map(|state| state.fs.clone());
+    if let Some(fs) = fs {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.reload_settings_for_profile(fs, cx, |settings_file, result, cx| {
+                if let settings::ParseStatus::Failed { error } = &result.parse_status {
+                    let settings_type = if matches!(settings_file, SettingsFile::User) {
+                        "user"
+                    } else {
+                        "global"
+                    };
+                    log::error!("Failed to load {settings_type} settings: {error}");
+                }
+                if matches!(settings_file, SettingsFile::User) {
+                    LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                        registry.reload_providers_for_profile(cx);
+                    });
+                }
+                cx.refresh_windows();
+            });
+        });
     }
-    command.spawn().map(|_| ())
+    cx.refresh_windows();
 }
 
-/// Opens directories assigned to another profile in that profile's process,
-/// returning the paths that should be opened in the current profile.
-pub fn route_paths_to_assigned_profiles(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let current_profile = paths::profile().unwrap_or(paths::DEFAULT_PROFILE);
+/// Switches the active profile to the profile assigned to the first path that
+/// has one, returning the paths that should be opened.
+pub fn route_paths_to_assigned_profiles(paths: Vec<PathBuf>, cx: &mut App) -> Vec<PathBuf> {
+    let current_profile = paths::profile().unwrap_or_else(|| paths::DEFAULT_PROFILE.to_owned());
     let registry = paths::ProfilesRegistry::load();
-    let mut remaining = Vec::new();
-    for path in paths {
+    for path in &paths {
         if path.is_dir()
-            && let Some(profile) = registry.profile_for_folder(&path)
-            && profile != current_profile
+            && let Some(profile) = registry.profile_for_folder(path)
+            && profile != current_profile.as_str()
         {
-            if let Err(error) = open_profile_process(profile, Some(&path)) {
-                log::error!("Failed to open folder in profile {profile}: {error}");
-                remaining.push(path);
-            }
-        } else {
-            remaining.push(path);
+            switch_profile(profile, cx);
+            break;
         }
     }
-    remaining
+    paths
 }
 
 /// String-based variant of [`route_paths_to_assigned_profiles`] for CLI requests.
-pub fn route_path_strings_to_assigned_profiles(paths: Vec<String>) -> Vec<String> {
-    route_paths_to_assigned_profiles(paths.into_iter().map(PathBuf::from).collect())
+pub fn route_path_strings_to_assigned_profiles(paths: Vec<String>, cx: &mut App) -> Vec<String> {
+    route_paths_to_assigned_profiles(paths.into_iter().map(PathBuf::from).collect(), cx)
         .into_iter()
         .map(|path| path.to_string_lossy().into_owned())
         .collect()
@@ -12459,25 +12483,25 @@ pub fn open_new(
 }
 
 pub fn create_and_open_local_file(
-    path: &'static Path,
+    path: PathBuf,
     window: &mut Window,
     cx: &mut Context<Workspace>,
     default_content: impl 'static + Send + FnOnce() -> Rope,
 ) -> Task<Result<Box<dyn ItemHandle>>> {
     cx.spawn_in(window, async move |workspace, cx| {
         let fs = workspace.read_with(cx, |workspace, _| workspace.app_state().fs.clone())?;
-        if !fs.is_file(path).await {
-            fs.create_file(path, Default::default()).await?;
-            fs.save(path, &default_content(), Default::default())
+        if !fs.is_file(&path).await {
+            fs.create_file(&path, Default::default()).await?;
+            fs.save(&path, &default_content(), Default::default())
                 .await?;
         }
 
         workspace
             .update_in(cx, |workspace, window, cx| {
-                workspace.with_local_or_wsl_workspace(window, cx, |workspace, window, cx| {
+                workspace.with_local_or_wsl_workspace(window, cx, move |workspace, window, cx| {
                     let path = workspace
                         .project
-                        .read_with(cx, |project, cx| project.try_windows_path_to_wsl(path, cx));
+                        .read_with(cx, |project, cx| project.try_windows_path_to_wsl(&path, cx));
                     cx.spawn_in(window, async move |workspace, cx| {
                         let path = path.await?;
 

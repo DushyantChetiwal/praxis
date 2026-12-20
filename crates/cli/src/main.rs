@@ -514,37 +514,43 @@ fn run() -> Result<()> {
     // The same rule as the app itself: a build that is not the released one keeps
     // its own directories. This has to agree with the app, because the socket the
     // CLI talks to it over lives in that directory.
-    let profile = args
-        .profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|profile| !profile.is_empty())
-        .map(str::to_owned);
+    let app_name = if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
+        release_channel::RELEASE_CHANNEL.display_name()
+    } else {
+        paths::APP_NAME
+    };
+    let base = paths::platform_data_dir_for(app_name);
+    let profile = paths::resolve_profile(
+        args.profile.as_deref(),
+        args.user_data_dir.as_deref().map(Path::new),
+        &base,
+    );
     if let Some(profile) = profile.as_deref()
         && !paths::is_valid_profile_name(profile)
     {
         anyhow::bail!("Invalid profile name {profile:?}: use letters, digits, '-', '_' or '.'");
     }
-    paths::set_profile(profile.clone());
-    let user_data_dir = if let Some(dir) = args.user_data_dir.clone() {
-        Some(dir)
-    } else if let Some(profile) = profile.as_deref() {
-        let app_name =
-            if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
-                release_channel::RELEASE_CHANNEL.display_name()
-            } else {
-                paths::APP_NAME
-            };
-        let base = paths::platform_data_dir_for(app_name);
-        paths::set_base_data_dir(base.clone());
-        Some(
-            paths::profile_data_dir(&base, profile)
-                .to_string_lossy()
-                .into_owned(),
-        )
+    // `--profile default` selects the implicit default profile.
+    let effective_profile = profile
+        .as_deref()
+        .filter(|profile| *profile != paths::DEFAULT_PROFILE)
+        .map(str::to_owned);
+    paths::set_profile(effective_profile);
+    if let Some(dir) = args.user_data_dir.as_deref() {
+        let dir = Path::new(dir);
+        if dir
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            == Some("profiles")
+            && let Some(base) = dir.parent().and_then(|parent| parent.parent())
+        {
+            paths::set_base_data_dir(base.to_path_buf());
+        }
     } else {
-        None
-    };
+        paths::set_base_data_dir(base);
+    }
+    let user_data_dir = args.user_data_dir.clone();
     if let Some(dir) = &user_data_dir {
         paths::set_custom_data_dir(dir);
     } else if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {
@@ -768,9 +774,7 @@ fn run() -> Result<()> {
     );
 
     // Route folders assigned to another profile to that profile's process.
-    let current_profile = paths::profile()
-        .unwrap_or(paths::DEFAULT_PROFILE)
-        .to_owned();
+    let current_profile = paths::profile().unwrap_or_else(|| paths::DEFAULT_PROFILE.to_owned());
     let registry = paths::ProfilesRegistry::load();
     let mut routed = false;
     let mut remaining_paths = Vec::new();
@@ -781,9 +785,7 @@ fn run() -> Result<()> {
             && profile != current_profile.as_str()
         {
             let mut command = std::process::Command::new(app.path());
-            if profile != paths::DEFAULT_PROFILE {
-                command.arg("--profile").arg(profile);
-            }
+            command.arg("--profile").arg(profile);
             command.arg(&path);
             command.spawn()?;
             routed = true;
@@ -828,6 +830,7 @@ fn run() -> Result<()> {
                     open_behavior,
                     env,
                     user_data_dir: user_data_dir_for_thread,
+                    profile: args.profile.clone(),
                     dev_container: args.dev_container,
                     cwd: env::current_dir().ok(),
                 };
@@ -1335,10 +1338,7 @@ mod windows {
     use std::process::{ExitStatus, Stdio};
 
     fn instance_key() -> String {
-        match paths::profile() {
-            Some(profile) => format!("{}-profile-{}", app_identifier(), profile),
-            None => app_identifier().to_string(),
-        }
+        app_identifier().to_string()
     }
 
     fn check_single_instance() -> bool {

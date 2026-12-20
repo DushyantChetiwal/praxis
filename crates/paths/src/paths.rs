@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 use util::paths::SanitizedPath;
@@ -53,8 +53,8 @@ pub const APP_NAME_LOWERCASE: &str = {
 /// The directory will be created if it doesn't exist when set.
 static CUSTOM_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// The active profile name, set once at startup before any path is read.
-static PROFILE: OnceLock<String> = OnceLock::new();
+/// The active profile name. Can be changed at runtime to switch profiles in place.
+static PROFILE: RwLock<Option<String>> = RwLock::new(None);
 
 /// The data directory shared by all profiles (the default profile's data dir).
 static BASE_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -62,16 +62,19 @@ static BASE_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// The name of the implicit default profile, which uses the base data directory.
 pub const DEFAULT_PROFILE: &str = "default";
 
-/// Sets the active profile name. Must be called before any path is resolved.
+/// Sets the active profile name.
 pub fn set_profile(profile: Option<String>) {
-    if let Some(profile) = profile {
-        let _ = PROFILE.set(profile);
-    }
+    *PROFILE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = profile;
 }
 
 /// The active profile name, if any.
-pub fn profile() -> Option<&'static str> {
-    PROFILE.get().map(String::as_str)
+pub fn profile() -> Option<String> {
+    PROFILE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 /// Sets the data directory shared by all profiles.
@@ -100,6 +103,35 @@ pub fn profile_data_dir(base: &Path, profile: &str) -> PathBuf {
     base.join("profiles").join(profile)
 }
 
+/// The config directory for a named profile.
+pub fn profile_config_dir(profile: &str) -> PathBuf {
+    profile_data_dir(base_data_dir(), profile).join("config")
+}
+
+/// The settings file for the active profile.
+pub fn active_settings_file() -> PathBuf {
+    match profile() {
+        Some(profile) => profile_config_dir(&profile).join("settings.json"),
+        None => config_dir().join("settings.json"),
+    }
+}
+
+/// The global settings file for the active profile.
+pub fn active_global_settings_file() -> PathBuf {
+    match profile() {
+        Some(profile) => profile_config_dir(&profile).join("global_settings.json"),
+        None => config_dir().join("global_settings.json"),
+    }
+}
+
+/// The development credentials file for the active profile.
+pub fn active_credentials_file() -> PathBuf {
+    match profile() {
+        Some(profile) => profile_config_dir(&profile).join("development_credentials"),
+        None => config_dir().join("development_credentials"),
+    }
+}
+
 /// Infers a profile name from a data directory laid out as `<base>/profiles/<name>`.
 pub fn profile_from_data_dir(dir: &Path) -> Option<String> {
     let name = dir.file_name()?.to_str()?;
@@ -121,18 +153,30 @@ pub struct ProfilesRegistry {
     /// Normalized folder path -> profile name. Missing means the default profile.
     #[serde(default)]
     pub folders: BTreeMap<String, String>,
+    /// Profile opened when no `--profile` is given. Missing means the implicit default profile.
+    #[serde(default)]
+    pub default_profile: Option<String>,
 }
 
 impl ProfilesRegistry {
     pub fn load() -> Self {
-        std::fs::read_to_string(profiles_registry_path())
+        Self::load_from(base_data_dir())
+    }
+
+    /// Loads the registry stored under `base`, without resolving the data directory.
+    pub fn load_from(base: &Path) -> Self {
+        std::fs::read_to_string(base.join("profiles.json"))
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = profiles_registry_path();
+        self.save_to(base_data_dir())
+    }
+
+    pub fn save_to(&self, base: &Path) -> std::io::Result<()> {
+        let path = base.join("profiles.json");
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -163,6 +207,29 @@ impl ProfilesRegistry {
     pub fn remove_profile(&mut self, name: &str) {
         self.profiles.retain(|profile| profile.as_str() != name);
         self.folders.retain(|_, profile| profile.as_str() != name);
+        if self.default_profile.as_deref() == Some(name) {
+            self.default_profile = None;
+        }
+    }
+
+    /// Sets the profile opened when no `--profile` is given. `default` restores
+    /// the implicit default profile.
+    pub fn set_default_profile(&mut self, name: &str) {
+        if name == DEFAULT_PROFILE {
+            self.default_profile = None;
+        } else if is_valid_profile_name(name) {
+            self.ensure_profile(name);
+            self.default_profile = Some(name.to_owned());
+        }
+    }
+
+    /// The profile opened when no `--profile` is given.
+    pub fn default_profile_name(&self) -> String {
+        self.default_profile
+            .as_deref()
+            .filter(|profile| is_valid_profile_name(profile) && *profile != DEFAULT_PROFILE)
+            .unwrap_or(DEFAULT_PROFILE)
+            .to_owned()
     }
 
     /// The profile assigned to `folder` or one of its ancestors, if any.
@@ -186,6 +253,34 @@ impl ProfilesRegistry {
             }
         }
     }
+}
+
+/// The profile opened when no `--profile` is given.
+pub fn default_profile_name() -> String {
+    ProfilesRegistry::load().default_profile_name()
+}
+
+/// Resolves the profile to use from an explicit `--profile`, a data directory
+/// under `profiles/`, or the configured default profile.
+pub fn resolve_profile(
+    explicit_profile: Option<&str>,
+    user_data_dir: Option<&Path>,
+    base: &Path,
+) -> Option<String> {
+    explicit_profile
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty())
+        .map(str::to_owned)
+        .or_else(|| user_data_dir.and_then(profile_from_data_dir))
+        .or_else(|| {
+            if user_data_dir.is_some() {
+                None
+            } else {
+                ProfilesRegistry::load_from(base)
+                    .default_profile
+                    .filter(|profile| is_valid_profile_name(profile) && profile != DEFAULT_PROFILE)
+            }
+        })
 }
 
 fn normalize_folder_key(path: &Path) -> String {
@@ -739,4 +834,92 @@ pub fn global_gitignore_path() -> Option<PathBuf> {
     GLOBAL_GITIGNORE_PATH
         .get_or_init(::ignore::gitignore::gitconfig_excludes_path)
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_base(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("praxis-paths-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_profiles_registry_default_profile_round_trip() {
+        let base = temp_base("default-profile");
+        let mut registry = ProfilesRegistry::default();
+        registry.ensure_profile("work");
+        registry.ensure_profile("personal");
+        registry.set_default_profile("personal");
+        registry.save_to(&base).unwrap();
+
+        let loaded = ProfilesRegistry::load_from(&base);
+        assert_eq!(loaded.default_profile.as_deref(), Some("personal"));
+        assert_eq!(loaded.default_profile_name(), "personal");
+        assert_eq!(loaded.all_profiles(), vec!["default", "work", "personal"]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_removing_the_default_profile_clears_the_default() {
+        let mut registry = ProfilesRegistry::default();
+        registry.ensure_profile("personal");
+        registry.set_default_profile("personal");
+        registry.remove_profile("personal");
+
+        assert_eq!(registry.default_profile, None);
+        assert_eq!(registry.default_profile_name(), DEFAULT_PROFILE);
+    }
+
+    #[test]
+    fn test_setting_the_default_profile_to_default_clears_it() {
+        let mut registry = ProfilesRegistry::default();
+        registry.ensure_profile("personal");
+        registry.set_default_profile("personal");
+        registry.set_default_profile(DEFAULT_PROFILE);
+
+        assert_eq!(registry.default_profile, None);
+        assert_eq!(registry.default_profile_name(), DEFAULT_PROFILE);
+    }
+
+    #[test]
+    fn test_resolve_profile_prefers_explicit_then_data_dir_then_configured_default() {
+        let base = temp_base("resolve-profile");
+        let mut registry = ProfilesRegistry::default();
+        registry.ensure_profile("work");
+        registry.ensure_profile("personal");
+        registry.set_default_profile("personal");
+        registry.save_to(&base).unwrap();
+
+        assert_eq!(
+            resolve_profile(Some("work"), None, &base).as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            resolve_profile(Some("default"), None, &base).as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            resolve_profile(None, None, &base).as_deref(),
+            Some("personal")
+        );
+
+        let profile_dir = profile_data_dir(&base, "work");
+        assert_eq!(
+            resolve_profile(None, Some(&profile_dir), &base).as_deref(),
+            Some("work")
+        );
+
+        // An explicit data directory outside `profiles/` does not fall back to
+        // the configured default profile.
+        let other = base.join("other");
+        assert_eq!(resolve_profile(None, Some(&other), &base), None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -360,12 +360,12 @@ impl SettingsStore {
         let (mut user_settings_file_rx, user_settings_watcher) = crate::watch_config_file(
             cx.background_executor(),
             fs.clone(),
-            paths::settings_file().clone(),
+            paths::active_settings_file(),
         );
         let (mut global_settings_file_rx, global_settings_watcher) = crate::watch_config_file(
             cx.background_executor(),
             fs,
-            paths::global_settings_file().clone(),
+            paths::active_global_settings_file(),
         );
 
         let global_content = cx
@@ -390,6 +390,60 @@ impl SettingsStore {
                 user_settings_file_rx.map(|content| (SettingsFile::User, content)),
             );
 
+            while let Some((settings_file, content)) = settings_streams.next().await {
+                cx.update_global(|store: &mut SettingsStore, cx| {
+                    let result = match settings_file {
+                        SettingsFile::User => store.set_user_settings(&content, cx),
+                        SettingsFile::Global => store.set_global_settings(&content, cx),
+                        _ => return,
+                    };
+                    settings_changed(settings_file, result, cx);
+                    cx.refresh_windows();
+                });
+            }
+        }));
+    }
+
+    /// Re-watches and reloads the settings files for the active profile.
+    ///
+    /// Used when switching profiles in place, so the new profile's settings take
+    /// effect without restarting the process.
+    pub fn reload_settings_for_profile(
+        &mut self,
+        fs: Arc<dyn Fs>,
+        cx: &mut App,
+        settings_changed: impl 'static + Fn(SettingsFile, SettingsParseResult, &mut App),
+    ) {
+        self._settings_files_watcher = None;
+        let user_settings_path = paths::active_settings_file();
+        let global_settings_path = paths::active_global_settings_file();
+        self._settings_files_watcher = Some(cx.spawn(async move |cx| {
+            let (mut user_settings_file_rx, user_settings_watcher) =
+                crate::watch_config_file(cx.background_executor(), fs.clone(), user_settings_path);
+            let (mut global_settings_file_rx, global_settings_watcher) =
+                crate::watch_config_file(cx.background_executor(), fs, global_settings_path);
+            let _user_settings_watcher = user_settings_watcher;
+            let _global_settings_watcher = global_settings_watcher;
+
+            if let Some(content) = user_settings_file_rx.next().await {
+                cx.update_global(|store: &mut SettingsStore, cx| {
+                    let result = store.set_user_settings(&content, cx);
+                    settings_changed(SettingsFile::User, result, cx);
+                    cx.refresh_windows();
+                });
+            }
+            if let Some(content) = global_settings_file_rx.next().await {
+                cx.update_global(|store: &mut SettingsStore, cx| {
+                    let result = store.set_global_settings(&content, cx);
+                    settings_changed(SettingsFile::Global, result, cx);
+                    cx.refresh_windows();
+                });
+            }
+
+            let mut settings_streams = futures::stream::select(
+                global_settings_file_rx.map(|content| (SettingsFile::Global, content)),
+                user_settings_file_rx.map(|content| (SettingsFile::User, content)),
+            );
             while let Some((settings_file, content)) = settings_streams.next().await {
                 cx.update_global(|store: &mut SettingsStore, cx| {
                     let result = match settings_file {
@@ -544,7 +598,7 @@ impl SettingsStore {
     }
 
     pub async fn load_settings(fs: &Arc<dyn Fs>) -> Result<String> {
-        match fs.load(paths::settings_file()).await {
+        match fs.load(&paths::active_settings_file()).await {
             result @ Ok(_) => result,
             Err(err) => {
                 if let Some(e) = err.downcast_ref::<std::io::Error>()
@@ -571,7 +625,8 @@ impl SettingsStore {
                         let old_text = Self::load_settings(&fs).await?;
                         let new_text = update(old_text, cx.clone())?;
 
-                        let settings_path = paths::settings_file().as_path();
+                        let settings_path = paths::active_settings_file();
+                        let settings_path = settings_path.as_path();
                         if fs.is_file(settings_path).await {
                             let resolved_path =
                                 fs.canonicalize(settings_path).await.with_context(|| {

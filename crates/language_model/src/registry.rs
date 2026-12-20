@@ -179,6 +179,33 @@ impl LanguageModelRegistry {
         self.authenticate_providers_with_retry(true, cx);
     }
 
+    /// Re-authenticates every provider after the active profile changed, so
+    /// cached API keys are reloaded from the new profile's credentials.
+    pub fn reload_providers_for_profile(&mut self, cx: &mut Context<Self>) {
+        self.authentication_tasks.clear();
+        for provider in self.providers() {
+            let provider_id = provider.id();
+            self.authentication_tasks.insert(
+                provider_id,
+                cx.spawn(async move |registry, cx| {
+                    if let Err(error) = cx.update(|cx| provider.authenticate(cx)).await {
+                        match error {
+                            AuthenticateError::CredentialsNotFound
+                            | AuthenticateError::ConnectionRefused => {}
+                            _ => log::error!(
+                                "Failed to authenticate provider: {}: {error:#}",
+                                provider.name().0
+                            ),
+                        }
+                    }
+                    registry
+                        .update(cx, |registry, cx| registry.refresh_fallback_model(cx))
+                        .ok();
+                }),
+            );
+        }
+    }
+
     pub fn providers(&self) -> Vec<Arc<dyn LanguageModelProvider>> {
         let zed_provider_id = LanguageModelProviderId("zed.dev".into());
         let mut providers = Vec::with_capacity(self.providers.len());

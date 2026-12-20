@@ -80,14 +80,8 @@ impl ProfileModal {
     }
 
     fn open_profile(&mut self, profile: &str, cx: &mut Context<Self>) {
-        let folder = self.current_folder.clone();
-        match workspace::open_profile_process(profile, folder.as_deref()) {
-            Ok(()) => cx.emit(DismissEvent),
-            Err(error) => {
-                self.last_error = Some(format!("Could not open profile: {error}").into());
-                cx.notify();
-            }
-        }
+        workspace::switch_profile(profile, cx);
+        cx.emit(DismissEvent);
     }
 
     fn assign_current_folder(&mut self, profile: &str, cx: &mut Context<Self>) {
@@ -109,21 +103,25 @@ impl ProfileModal {
         self.registry.remove_profile(profile);
         self.save_registry(cx);
     }
+
+    fn set_default_profile(&mut self, profile: &str, cx: &mut Context<Self>) {
+        self.registry.set_default_profile(profile);
+        self.save_registry(cx);
+    }
 }
 
 impl Render for ProfileModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let current_profile = paths::profile()
-            .unwrap_or(paths::DEFAULT_PROFILE)
-            .to_owned();
+        let current_profile = paths::profile().unwrap_or_else(|| paths::DEFAULT_PROFILE.to_owned());
         let profiles = self.registry.all_profiles();
+        let default_profile = self.registry.default_profile_name();
         let current_folder = self.current_folder.clone();
         let assigned_profile = current_folder
             .as_deref()
             .and_then(|folder| self.registry.profile_for_folder(folder))
             .map(str::to_owned)
-            .unwrap_or_else(|| paths::DEFAULT_PROFILE.to_owned());
+            .unwrap_or_else(|| default_profile.clone());
 
         v_flex()
             .key_context("ProfileModal")
@@ -198,26 +196,53 @@ impl Render for ProfileModal {
                             .children(profiles.iter().map(|profile| {
                                 let profile_for_open = profile.clone();
                                 let profile_for_delete = profile.clone();
+                                let profile_for_default = profile.clone();
                                 let is_current = *profile == current_profile;
                                 let is_default = profile == paths::DEFAULT_PROFILE;
+                                let is_default_profile = *profile == default_profile;
                                 h_flex()
                                     .gap_2()
                                     .justify_between()
                                     .child(
-                                        h_flex().gap_1().child(Label::new(profile.clone())).when(
-                                            is_current,
-                                            |this| {
+                                        h_flex()
+                                            .gap_1()
+                                            .child(Label::new(profile.clone()))
+                                            .when(is_current, |this| {
                                                 this.child(
                                                     Label::new("current")
                                                         .size(LabelSize::Small)
                                                         .color(Color::Muted),
                                                 )
-                                            },
-                                        ),
+                                            })
+                                            .when(is_default_profile, |this| {
+                                                this.child(
+                                                    Label::new("default")
+                                                        .size(LabelSize::Small)
+                                                        .color(Color::Muted),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         h_flex()
                                             .gap_1()
+                                            .when(!is_default_profile, |this| {
+                                                this.child(
+                                                    Button::new(
+                                                        format!("default-profile-{profile}"),
+                                                        "Set default",
+                                                    )
+                                                    .style(ButtonStyle::Outlined)
+                                                    .label_size(LabelSize::Small)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _window, cx| {
+                                                            this.set_default_profile(
+                                                                &profile_for_default,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                            })
                                             .child(
                                                 Button::new(
                                                     format!("open-profile-{profile}"),

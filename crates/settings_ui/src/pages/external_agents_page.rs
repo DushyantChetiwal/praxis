@@ -899,7 +899,7 @@ async fn add_custom_agent_settings_entry(
 ) -> Result<()> {
     let item = workspace
         .update_in(cx, |_, window, cx| {
-            create_and_open_local_file(paths::settings_file(), window, cx, || {
+            create_and_open_local_file(paths::active_settings_file(), window, cx, || {
                 settings::initial_user_settings_content().as_ref().into()
             })
         })?
