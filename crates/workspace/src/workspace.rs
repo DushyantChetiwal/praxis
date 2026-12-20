@@ -12498,7 +12498,7 @@ pub fn create_and_open_local_file(
 
         workspace
             .update_in(cx, |workspace, window, cx| {
-                workspace.with_local_or_wsl_workspace(window, cx, |workspace, window, cx| {
+                workspace.with_local_or_wsl_workspace(window, cx, move |workspace, window, cx| {
                     let path = workspace
                         .project
                         .read_with(cx, |project, cx| project.try_windows_path_to_wsl(&path, cx));

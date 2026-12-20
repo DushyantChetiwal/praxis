@@ -186,7 +186,7 @@ impl LanguageModelRegistry {
         for provider in self.providers() {
             let provider_id = provider.id();
             self.authentication_tasks.insert(
-                provider_id.clone(),
+                provider_id,
                 cx.spawn(async move |registry, cx| {
                     if let Err(error) = cx.update(|cx| provider.authenticate(cx)).await {
                         match error {
