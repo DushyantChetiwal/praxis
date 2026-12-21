@@ -161,6 +161,43 @@ impl PraxisRemoteModal {
         (body.into_any_element(), footer)
     }
 
+    fn shared(
+        &self,
+        login: Option<String>,
+        device: String,
+        phones: Vec<PhoneInfo>,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, ModalFooter) {
+        let login = login.unwrap_or_default();
+        let signed_in = format!("Signed in as @{login} on {device}.");
+        let mut body = v_flex()
+            .gap_3()
+            .child(Label::new(signed_in))
+            .child(muted(
+                "Another Praxis profile window owns the phone connection. This profile's open windows are shared with your phone automatically.",
+            ));
+        if !phones.is_empty() {
+            let mut list = v_flex().gap_1().child(muted("Paired phones"));
+            for phone in &phones {
+                let paired_at = phone.paired_at.with_timezone(&chrono::Local);
+                let paired = format!("Paired {}", paired_at.format("%b %-d, %Y"));
+                list = list.child(
+                    v_flex()
+                        .child(Label::new(phone.name.clone()))
+                        .child(muted(paired)),
+                );
+            }
+            body = body.child(list);
+        }
+        let done = Button::new("praxis-remote-done", "Done").on_click(cx.listener(
+            |_, _: &ClickEvent, _, cx| {
+                cx.emit(DismissEvent);
+            },
+        ));
+        let footer = ModalFooter::new().end_slot(done);
+        (body.into_any_element(), footer)
+    }
+
     fn failed(
         &self,
         reason: String,
@@ -262,6 +299,7 @@ impl Render for PraxisRemoteModal {
             } => self.signing_in(user_code, verification_uri, cx),
             RemoteStatus::Connecting => self.connecting(set_up, cx),
             RemoteStatus::Connected => self.connected(login, device, phones, None, cx),
+            RemoteStatus::Shared => self.shared(login, device, phones, cx),
             RemoteStatus::Offline(reason) => {
                 self.connected(login, device, phones, Some(reason), cx)
             }

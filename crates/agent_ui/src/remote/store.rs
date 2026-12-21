@@ -61,11 +61,16 @@ pub(super) fn secrets_file_in_use() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-pub(super) fn acquire_channel_lock() -> Result<std::fs::File> {
+pub(super) enum ChannelLock {
+    Acquired(std::fs::File),
+    Busy,
+}
+
+pub(super) fn acquire_channel_lock() -> Result<ChannelLock> {
     lock_channel_file(&state_path().with_extension("lock"))
 }
 
-fn lock_channel_file(path: &std::path::Path) -> Result<std::fs::File> {
+fn lock_channel_file(path: &std::path::Path) -> Result<ChannelLock> {
     let parent = path
         .parent()
         .context("Praxis Remote's lock has no folder")?;
@@ -77,10 +82,8 @@ fn lock_channel_file(path: &std::path::Path) -> Result<std::fs::File> {
         .truncate(false)
         .open(path)?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
-            "Another Praxis process owns this phone connection. Open the folder in that process; existing sessions are unchanged."
-        ),
+        Ok(()) => Ok(ChannelLock::Acquired(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(ChannelLock::Busy),
         Err(std::fs::TryLockError::Error(error)) => {
             Err(error).with_context(|| format!("locking {}", path.display()))
         }
@@ -239,10 +242,18 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("state.lock");
         let first = lock_channel_file(&path).expect("first process owns channel");
-        assert!(lock_channel_file(&path).is_err());
+        assert!(matches!(first, ChannelLock::Acquired(_)));
+        assert!(matches!(
+            lock_channel_file(&path).expect("second process sees busy"),
+            ChannelLock::Busy
+        ));
         drop(first);
         let second = lock_channel_file(&path).expect("ownership released");
-        assert!(lock_channel_file(&path).is_err());
+        assert!(matches!(second, ChannelLock::Acquired(_)));
+        assert!(matches!(
+            lock_channel_file(&path).expect("busy while held"),
+            ChannelLock::Busy
+        ));
         drop(second);
         assert!(
             path.exists(),
