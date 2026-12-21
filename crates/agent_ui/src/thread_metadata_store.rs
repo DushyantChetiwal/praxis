@@ -95,6 +95,20 @@ pub(crate) fn run_thread_metadata_migrations(connection: &db::sqlez::connection:
 pub fn init(cx: &mut App) {
     ThreadMetadataStore::init_global(cx);
     let migration_task = migrate_thread_metadata(cx);
+    let (done_tx, done_rx) = futures::channel::oneshot::channel::<()>();
+    let ready = cx
+        .background_spawn(async move {
+            done_rx.await.ok();
+        })
+        .shared();
+    ThreadMetadataStore::global(cx).update(cx, |store, _cx| {
+        store.migration_task = Some(ready);
+    });
+    let migration_task = cx.spawn(async move |_| {
+        let result = migration_task.await;
+        done_tx.send(()).ok();
+        result
+    });
     migrate_thread_remote_connections(cx, migration_task);
     migrate_thread_ids(cx);
 }
@@ -353,11 +367,15 @@ pub fn backfill_remote_connection_for_workspace(
     cx: &mut App,
 ) {
     let store = ThreadMetadataStore::global(cx);
-    let db = store.read(cx).db.clone();
+    let (db, migration_ready) = {
+        let store = store.read(cx);
+        (store.db.clone(), store.migration_task())
+    };
     let workspace_db = WorkspaceDb::global(cx);
     let fs = <dyn Fs>::global(cx);
 
     cx.spawn(async move |cx| -> anyhow::Result<()> {
+        migration_ready.await;
         let recent_workspaces = workspace_db
             .recent_project_workspaces_ungrouped(fs.as_ref())
             .await?;
@@ -627,6 +645,7 @@ pub struct ThreadMetadataStore {
     threads_by_main_paths: HashMap<PathList, HashSet<ThreadId>>,
     threads_by_session: HashMap<acp::SessionId, ThreadId>,
     reload_task: Option<Shared<Task<()>>>,
+    migration_task: Option<Shared<Task<()>>>,
     is_loaded: bool,
     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
     pending_thread_ops_tx: async_channel::Sender<DbOperation>,
@@ -735,6 +754,12 @@ impl ThreadMetadataStore {
 
     pub fn reload_task(&self) -> Shared<Task<()>> {
         self.reload_task
+            .clone()
+            .unwrap_or_else(|| Task::ready(()).shared())
+    }
+
+    pub fn migration_task(&self) -> Shared<Task<()>> {
+        self.migration_task
             .clone()
             .unwrap_or_else(|| Task::ready(()).shared())
     }
@@ -1519,6 +1544,7 @@ impl ThreadMetadataStore {
             threads_by_main_paths: HashMap::default(),
             threads_by_session: HashMap::default(),
             reload_task: None,
+            migration_task: None,
             is_loaded: false,
             conversation_subscriptions: HashMap::default(),
             pending_thread_ops_tx: tx,

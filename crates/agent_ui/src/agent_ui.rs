@@ -699,25 +699,35 @@ pub fn init(
     terminal_thread_metadata_store::init(cx);
 
     cx.observe_new(|workspace: &mut Workspace, _window, cx| {
-        let (path_lists, remote_connection) = {
+        let backfill = |workspace: &Workspace, cx: &mut App| {
             let project = workspace.project().read(cx);
             let Some(remote_connection) = project.remote_connection_options(cx).cloned() else {
                 return;
             };
             let worktree_paths = project.worktree_paths(cx);
-            (
-                vec![
-                    worktree_paths.folder_path_list().clone(),
-                    worktree_paths.main_worktree_path_list().clone(),
-                ],
+            let path_lists = vec![
+                worktree_paths.folder_path_list().clone(),
+                worktree_paths.main_worktree_path_list().clone(),
+            ];
+            if path_lists.iter().all(|paths| paths.is_empty()) {
+                return;
+            }
+            thread_metadata_store::backfill_remote_connection_for_workspace(
+                path_lists,
                 remote_connection,
-            )
+                cx,
+            );
         };
-        thread_metadata_store::backfill_remote_connection_for_workspace(
-            path_lists,
-            remote_connection,
-            cx,
-        );
+
+        backfill(workspace, cx);
+
+        let project = workspace.project().clone();
+        cx.subscribe(&project, move |workspace, _project, event, cx| {
+            if matches!(event, project::Event::WorktreeAdded(_)) {
+                backfill(workspace, cx);
+            }
+        })
+        .detach();
     })
     .detach();
 
