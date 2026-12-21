@@ -902,19 +902,23 @@ impl TitleBar {
                                         .into_any_element()
                                 }
                             },
-                            move |_window, _cx| {
+                            move |window, _cx| {
                                 if let Some(folder) = folder_for_click.as_deref() {
                                     let mut registry = paths::ProfilesRegistry::load();
                                     registry.assign_folder(folder, Some(&profile_for_click));
                                     registry.save().log_err();
                                 }
                                 if !is_current {
-                                    workspace::open_profile_process(
+                                    match workspace::open_profile_process(
                                         &profile_for_click,
                                         folder_for_click.as_deref(),
                                         remote_connection_for_click.as_ref(),
-                                    )
-                                    .log_err();
+                                    ) {
+                                        Ok(()) => window.remove_window(),
+                                        Err(error) => log::error!(
+                                            "Failed to open profile {profile_for_click}: {error}"
+                                        ),
+                                    }
                                 }
                             },
                         );

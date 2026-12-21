@@ -82,13 +82,13 @@ impl ProfileModal {
         self.save_registry(cx);
     }
 
-    fn open_profile(&mut self, profile: &str, cx: &mut Context<Self>) {
+    fn open_profile(&mut self, profile: &str, window: &mut Window, cx: &mut Context<Self>) {
         match workspace::open_profile_process(
             profile,
             self.current_folder.as_deref(),
             self.current_remote_connection.as_ref(),
         ) {
-            Ok(()) => cx.emit(DismissEvent),
+            Ok(()) => window.remove_window(),
             Err(error) => {
                 self.last_error = Some(format!("Could not open profile: {error}").into());
                 cx.notify();
@@ -265,8 +265,12 @@ impl Render for ProfileModal {
                                                 .style(ButtonStyle::Outlined)
                                                 .label_size(LabelSize::Small)
                                                 .on_click(cx.listener(
-                                                    move |this, _, _window, cx| {
-                                                        this.open_profile(&profile_for_open, cx);
+                                                    move |this, _, window, cx| {
+                                                        this.open_profile(
+                                                            &profile_for_open,
+                                                            window,
+                                                            cx,
+                                                        );
                                                     },
                                                 )),
                                             )
