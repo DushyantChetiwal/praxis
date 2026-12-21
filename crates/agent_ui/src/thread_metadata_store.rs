@@ -278,24 +278,15 @@ fn migrate_thread_remote_connections(cx: &mut App, migration_task: Task<anyhow::
             }
         }
 
-        let mut reloaded = false;
-        for metadata in db.list()? {
-            if metadata.remote_connection.is_some() {
-                continue;
-            }
-
-            if let Some(remote_connection) = remote_path_lists
-                .get(metadata.folder_paths())
-                .or_else(|| remote_path_lists.get(metadata.main_worktree_paths()))
-            {
-                db.save(ThreadMetadata {
-                    remote_connection: Some(remote_connection.clone()),
-                    ..metadata
-                })
-                .await?;
-                reloaded = true;
-            }
+        // A fresh profile database starts with no recent workspaces, so there
+        // is nothing to match against yet. Leave the migration unmarked so it
+        // retries once a remote workspace has been opened in this profile.
+        if remote_path_lists.is_empty() {
+            return Ok(());
         }
+
+        let reloaded =
+            backfill_remote_connections(&db, &remote_path_lists, &local_path_lists).await?;
 
         let reloaded_task = reloaded
             .then_some(store.update(cx, |store, cx| store.reload(cx)))
@@ -308,6 +299,93 @@ fn migrate_thread_remote_connections(cx: &mut App, migration_task: Task<anyhow::
         .await?;
         reloaded_task.await;
 
+        Ok(())
+    })
+    .detach_and_log_err(cx);
+}
+
+/// Backfills `remote_connection` on threads that were saved without one (for
+/// example, threads migrated from the shared thread store into a fresh profile
+/// database) whose paths match a remote workspace.
+async fn backfill_remote_connections(
+    db: &ThreadMetadataDb,
+    remote_path_lists: &HashMap<PathList, RemoteConnectionOptions>,
+    local_path_lists: &HashSet<PathList>,
+) -> anyhow::Result<bool> {
+    let mut reloaded = false;
+    for metadata in db.list()? {
+        if metadata.remote_connection.is_some() {
+            continue;
+        }
+
+        let folder_paths = metadata.folder_paths();
+        let main_worktree_paths = metadata.main_worktree_paths();
+        let is_local = local_path_lists.contains(folder_paths)
+            || local_path_lists.contains(main_worktree_paths);
+        if is_local {
+            continue;
+        }
+
+        if let Some(remote_connection) = remote_path_lists
+            .get(folder_paths)
+            .or_else(|| remote_path_lists.get(main_worktree_paths))
+        {
+            db.save(ThreadMetadata {
+                remote_connection: Some(remote_connection.clone()),
+                ..metadata
+            })
+            .await?;
+            reloaded = true;
+        }
+    }
+    Ok(reloaded)
+}
+
+/// Backfills `remote_connection` on threads that were saved without one (for
+/// example, threads migrated from the shared thread store into a fresh profile
+/// database) and whose paths match the given remote workspace.
+///
+/// Called when a remote workspace is opened so threads created in another
+/// profile appear in the sidebar without waiting for a restart.
+pub fn backfill_remote_connection_for_workspace(
+    path_lists: Vec<PathList>,
+    remote_connection: RemoteConnectionOptions,
+    cx: &mut App,
+) {
+    let store = ThreadMetadataStore::global(cx);
+    let db = store.read(cx).db.clone();
+    let workspace_db = WorkspaceDb::global(cx);
+    let fs = <dyn Fs>::global(cx);
+
+    cx.spawn(async move |cx| -> anyhow::Result<()> {
+        let recent_workspaces = workspace_db
+            .recent_project_workspaces_ungrouped(fs.as_ref())
+            .await?;
+
+        let local_path_lists = recent_workspaces
+            .iter()
+            .filter(|workspace| {
+                !workspace.paths.is_empty()
+                    && matches!(workspace.location, SerializedWorkspaceLocation::Local)
+            })
+            .map(|workspace| workspace.paths.clone())
+            .collect::<HashSet<_>>();
+
+        let remote_path_lists = path_lists
+            .into_iter()
+            .filter(|paths| !paths.is_empty() && !local_path_lists.contains(paths))
+            .map(|paths| (paths, remote_connection.clone()))
+            .collect::<HashMap<_, _>>();
+
+        if remote_path_lists.is_empty() {
+            return Ok(());
+        }
+
+        let reloaded =
+            backfill_remote_connections(&db, &remote_path_lists, &local_path_lists).await?;
+        if reloaded {
+            store.update(cx, |store, cx| store.reload(cx)).await;
+        }
         Ok(())
     })
     .detach_and_log_err(cx);
@@ -2759,6 +2837,156 @@ mod tests {
                 user: Some("anth".to_string()),
             }))
         );
+    }
+
+    #[gpui::test]
+    async fn test_migrate_thread_remote_connections_retries_when_no_remote_workspaces(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let folder_paths = PathList::new(&[Path::new("/remote-project")]);
+        let metadata = make_metadata(
+            "remote-session",
+            "Remote Thread",
+            Utc::now(),
+            folder_paths.clone(),
+        );
+
+        cx.update(|cx| {
+            let store = ThreadMetadataStore::global(cx);
+            store.update(cx, |store, cx| {
+                store.save(metadata, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        // A fresh profile database has no recent workspaces yet, so the
+        // migration cannot match any remote paths and must stay unmarked.
+        clear_thread_metadata_remote_connection_backfill(cx);
+        cx.update(|cx| {
+            migrate_thread_remote_connections(cx, Task::ready(Ok(())));
+        });
+        cx.run_until_parked();
+
+        let kvp = cx.update(|cx| KeyValueStore::global(cx));
+        assert!(
+            gpui::block_on(kvp.read_kvp(
+                "thread-metadata-remote-connection-backfill".to_string()
+            ))
+            .unwrap()
+            .is_none(),
+            "migration must stay unmarked until a remote workspace exists"
+        );
+
+        // Once the remote workspace is recorded, the retried migration
+        // backfills the thread's remote connection.
+        let workspace_db = cx.update(|cx| WorkspaceDb::global(cx));
+        let workspace_id = workspace_db.next_id().await.unwrap();
+        let serialized_paths = folder_paths.serialize();
+        let remote_connection_id = 1_i64;
+        workspace_db
+            .write(move |conn| {
+                let mut stmt = Statement::prepare(
+                    conn,
+                    "INSERT INTO remote_connections(id, kind, user, distro) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                let mut next_index = stmt.bind(&remote_connection_id, 1)?;
+                next_index = stmt.bind(&"wsl", next_index)?;
+                next_index = stmt.bind(&Some("anth".to_string()), next_index)?;
+                stmt.bind(&Some("Ubuntu".to_string()), next_index)?;
+                stmt.exec()?;
+
+                let mut stmt = Statement::prepare(
+                    conn,
+                    "UPDATE workspaces SET paths = ?2, paths_order = ?3, remote_connection_id = ?4, timestamp = CURRENT_TIMESTAMP WHERE workspace_id = ?1",
+                )?;
+                let mut next_index = stmt.bind(&workspace_id, 1)?;
+                next_index = stmt.bind(&serialized_paths.paths, next_index)?;
+                next_index = stmt.bind(&serialized_paths.order, next_index)?;
+                stmt.bind(&Some(remote_connection_id as i32), next_index)?;
+                stmt.exec()
+            })
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            migrate_thread_remote_connections(cx, Task::ready(Ok(())));
+        });
+        cx.run_until_parked();
+
+        let metadata = cx.update(|cx| {
+            let store = ThreadMetadataStore::global(cx);
+            store
+                .read(cx)
+                .entry_by_session(&acp::SessionId::new("remote-session"))
+                .cloned()
+                .expect("expected migrated metadata row")
+        });
+
+        assert_eq!(
+            metadata.remote_connection,
+            Some(RemoteConnectionOptions::Wsl(WslConnectionOptions {
+                distro_name: "Ubuntu".to_string(),
+                user: Some("anth".to_string()),
+            }))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_backfill_remote_connection_for_workspace(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let remote_paths = PathList::new(&[Path::new("/remote-project")]);
+        let local_paths = PathList::new(&[Path::new("/local-project")]);
+        let now = Utc::now();
+        let remote_metadata = make_metadata(
+            "remote-session",
+            "Remote Thread",
+            now,
+            remote_paths.clone(),
+        );
+        let local_metadata = make_metadata(
+            "local-session",
+            "Local Thread",
+            now,
+            local_paths.clone(),
+        );
+
+        cx.update(|cx| {
+            let store = ThreadMetadataStore::global(cx);
+            store.update(cx, |store, cx| {
+                store.save(remote_metadata, cx);
+                store.save(local_metadata, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let remote_connection = RemoteConnectionOptions::Wsl(WslConnectionOptions {
+            distro_name: "Ubuntu".to_string(),
+            user: Some("anth".to_string()),
+        });
+        cx.update(|cx| {
+            backfill_remote_connection_for_workspace(
+                vec![remote_paths.clone()],
+                remote_connection.clone(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let store = ThreadMetadataStore::global(cx);
+            let store = store.read(cx);
+            let remote = store
+                .entry_by_session(&acp::SessionId::new("remote-session"))
+                .expect("expected remote thread");
+            assert_eq!(remote.remote_connection, Some(remote_connection));
+            let local = store
+                .entry_by_session(&acp::SessionId::new("local-session"))
+                .expect("expected local thread");
+            assert_eq!(local.remote_connection, None);
+        });
     }
 
     #[gpui::test]

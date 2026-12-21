@@ -698,6 +698,29 @@ pub fn init(
     thread_metadata_store::init(cx);
     terminal_thread_metadata_store::init(cx);
 
+    cx.observe_new(|workspace: &mut Workspace, _window, cx| {
+        let (path_lists, remote_connection) = {
+            let project = workspace.project().read(cx);
+            let Some(remote_connection) = project.remote_connection_options(cx).cloned() else {
+                return;
+            };
+            let worktree_paths = project.worktree_paths(cx);
+            (
+                vec![
+                    worktree_paths.folder_path_list().clone(),
+                    worktree_paths.main_worktree_path_list().clone(),
+                ],
+                remote_connection,
+            )
+        };
+        thread_metadata_store::backfill_remote_connection_for_workspace(
+            path_lists,
+            remote_connection,
+            cx,
+        );
+    })
+    .detach();
+
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(
             move |workspace: &mut Workspace,
