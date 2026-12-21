@@ -2966,8 +2966,7 @@ mod tests {
         let now = Utc::now();
         let remote_metadata =
             make_metadata("remote-session", "Remote Thread", now, remote_paths.clone());
-        let local_metadata =
-            make_metadata("local-session", "Local Thread", now, local_paths.clone());
+        let local_metadata = make_metadata("local-session", "Local Thread", now, local_paths);
 
         cx.update(|cx| {
             let store = ThreadMetadataStore::global(cx);
