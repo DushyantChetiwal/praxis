@@ -248,7 +248,7 @@ pub fn init(cx: &mut App) {
     .on_action(|&zed_actions::OpenKeymapFile, cx| {
         with_active_or_new_workspace(cx, |_, window, cx| {
             open_settings_file(
-                paths::keymap_file().clone(),
+                paths::keymap_file(),
                 || settings::initial_keymap_content().as_ref().into(),
                 window,
                 cx,
@@ -258,7 +258,7 @@ pub fn init(cx: &mut App) {
     .on_action(|_: &OpenSettingsFile, cx| {
         with_active_or_new_workspace(cx, |_, window, cx| {
             open_settings_file(
-                paths::active_settings_file(),
+                paths::settings_file(),
                 || settings::initial_user_settings_content().as_ref().into(),
                 window,
                 cx,
@@ -273,7 +273,7 @@ pub fn init(cx: &mut App) {
     .on_action(|_: &OpenTasks, cx| {
         with_active_or_new_workspace(cx, |_, window, cx| {
             open_settings_file(
-                paths::tasks_file().clone(),
+                paths::tasks_file(),
                 || settings::initial_tasks_content().as_ref().into(),
                 window,
                 cx,
@@ -283,7 +283,7 @@ pub fn init(cx: &mut App) {
     .on_action(|_: &OpenDebugTasks, cx| {
         with_active_or_new_workspace(cx, |_, window, cx| {
             open_settings_file(
-                paths::debug_scenarios_file().clone(),
+                paths::debug_scenarios_file(),
                 || settings::initial_debug_tasks_content().as_ref().into(),
                 window,
                 cx,
@@ -1063,8 +1063,18 @@ fn register_actions(
                     .as_local()
                     .map(|local| local.abs_path().to_path_buf())
             });
+            let current_remote_connection = workspace
+                .project()
+                .read(cx)
+                .remote_connection_options(cx)
+                .cloned();
             workspace.toggle_modal(window, cx, |window, cx| {
-                profile_modal::ProfileModal::new(current_folder, window, cx)
+                profile_modal::ProfileModal::new(
+                    current_folder,
+                    current_remote_connection,
+                    window,
+                    cx,
+                )
             });
         })
         .register_action(|workspace, action: &OpenBrowser, _window, cx| {
@@ -2759,7 +2769,7 @@ fn open_bundled_file(
 }
 
 fn open_settings_file(
-    abs_path: PathBuf,
+    abs_path: &'static Path,
     default_content: impl FnOnce() -> Rope + Send + 'static,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -2769,15 +2779,11 @@ fn open_settings_file(
             .update_in(cx, |workspace, window, cx| {
                 workspace.with_local_or_wsl_workspace(window, cx, move |workspace, window, cx| {
                     let project = workspace.project().clone();
-                    let config_dir = abs_path
-                        .parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| paths::config_dir().clone());
 
                     cx.spawn_in(window, async move |workspace, cx| {
                         let config_dir = project
                             .update(cx, |project, cx| {
-                                project.try_windows_path_to_wsl(&config_dir, cx)
+                                project.try_windows_path_to_wsl(paths::config_dir().as_path(), cx)
                             })
                             .await?;
                         // Set up a dedicated worktree for settings, since
@@ -9021,7 +9027,6 @@ mod tests {
             open_behavior,
             env,
             user_data_dir: None,
-            profile: None,
             dev_container: false,
             cwd: None,
         }

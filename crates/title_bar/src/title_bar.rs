@@ -813,10 +813,13 @@ impl TitleBar {
     }
 
     fn render_profile_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let current_profile = paths::profile().unwrap_or_else(|| paths::DEFAULT_PROFILE.to_owned());
+        let current_profile = paths::profile()
+            .unwrap_or(paths::DEFAULT_PROFILE)
+            .to_owned();
         let registry = paths::ProfilesRegistry::load();
         let profiles = registry.all_profiles();
         let default_profile = registry.default_profile_name();
+        let remote_connection = self.project.read(cx).remote_connection_options(cx).cloned();
         let current_folder = self.effective_active_worktree(cx).and_then(|worktree| {
             let worktree = worktree.read(cx);
             worktree
@@ -852,6 +855,7 @@ impl TitleBar {
                 let current_folder = current_folder.clone();
                 let assigned_profile = assigned_profile.clone();
                 let default_profile = default_profile.clone();
+                let remote_connection = remote_connection.clone();
                 ContextMenu::build(window, cx, |menu, _, _cx| {
                     let header = if current_folder.is_some() {
                         "This folder's profile"
@@ -869,6 +873,7 @@ impl TitleBar {
                         let is_default = *profile == default_profile;
                         let profile_for_click = profile.clone();
                         let folder_for_click = current_folder.clone();
+                        let remote_connection_for_click = remote_connection.clone();
                         menu = menu.custom_entry(
                             {
                                 let profile = profile.clone();
@@ -897,14 +902,23 @@ impl TitleBar {
                                         .into_any_element()
                                 }
                             },
-                            move |_window, cx| {
-                                if let Some(folder) = folder_for_click.clone() {
+                            move |window, _cx| {
+                                if let Some(folder) = folder_for_click.as_deref() {
                                     let mut registry = paths::ProfilesRegistry::load();
-                                    registry.assign_folder(&folder, Some(&profile_for_click));
+                                    registry.assign_folder(folder, Some(&profile_for_click));
                                     registry.save().log_err();
                                 }
                                 if !is_current {
-                                    workspace::switch_profile(&profile_for_click, cx);
+                                    if workspace::open_profile_process(
+                                        &profile_for_click,
+                                        folder_for_click.as_deref(),
+                                        remote_connection_for_click.as_ref(),
+                                    )
+                                    .log_err()
+                                    .is_some()
+                                    {
+                                        window.remove_window();
+                                    }
                                 }
                             },
                         );

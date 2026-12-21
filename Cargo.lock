@@ -10126,7 +10126,6 @@ dependencies = [
  "language_model_core",
  "log",
  "parking_lot",
- "paths",
  "thiserror 2.0.21",
 ]
 
@@ -23120,7 +23119,6 @@ dependencies = [
  "gpui_http_client",
  "itertools 0.14.0",
  "language",
- "language_model",
  "log",
  "lsp",
  "managed_resources",

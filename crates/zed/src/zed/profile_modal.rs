@@ -17,6 +17,7 @@ pub struct ProfileModal {
     last_error: Option<SharedString>,
     registry: paths::ProfilesRegistry,
     current_folder: Option<PathBuf>,
+    current_remote_connection: Option<remote::RemoteConnectionOptions>,
 }
 
 impl EventEmitter<DismissEvent> for ProfileModal {}
@@ -31,6 +32,7 @@ impl Focusable for ProfileModal {
 impl ProfileModal {
     pub fn new(
         current_folder: Option<PathBuf>,
+        current_remote_connection: Option<remote::RemoteConnectionOptions>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -44,6 +46,7 @@ impl ProfileModal {
             last_error: None,
             registry: paths::ProfilesRegistry::load(),
             current_folder,
+            current_remote_connection,
         }
     }
 
@@ -79,9 +82,18 @@ impl ProfileModal {
         self.save_registry(cx);
     }
 
-    fn open_profile(&mut self, profile: &str, cx: &mut Context<Self>) {
-        workspace::switch_profile(profile, cx);
-        cx.emit(DismissEvent);
+    fn open_profile(&mut self, profile: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match workspace::open_profile_process(
+            profile,
+            self.current_folder.as_deref(),
+            self.current_remote_connection.as_ref(),
+        ) {
+            Ok(()) => window.remove_window(),
+            Err(error) => {
+                self.last_error = Some(format!("Could not open profile: {error}").into());
+                cx.notify();
+            }
+        }
     }
 
     fn assign_current_folder(&mut self, profile: &str, cx: &mut Context<Self>) {
@@ -113,7 +125,9 @@ impl ProfileModal {
 impl Render for ProfileModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let current_profile = paths::profile().unwrap_or_else(|| paths::DEFAULT_PROFILE.to_owned());
+        let current_profile = paths::profile()
+            .unwrap_or(paths::DEFAULT_PROFILE)
+            .to_owned();
         let profiles = self.registry.all_profiles();
         let default_profile = self.registry.default_profile_name();
         let current_folder = self.current_folder.clone();
@@ -251,8 +265,12 @@ impl Render for ProfileModal {
                                                 .style(ButtonStyle::Outlined)
                                                 .label_size(LabelSize::Small)
                                                 .on_click(cx.listener(
-                                                    move |this, _, _window, cx| {
-                                                        this.open_profile(&profile_for_open, cx);
+                                                    move |this, _, window, cx| {
+                                                        this.open_profile(
+                                                            &profile_for_open,
+                                                            window,
+                                                            cx,
+                                                        );
                                                     },
                                                 )),
                                             )

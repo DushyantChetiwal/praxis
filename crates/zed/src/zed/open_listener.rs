@@ -617,13 +617,9 @@ pub async fn handle_cli_request(
             mut open_behavior,
             env,
             user_data_dir: _,
-            profile,
             dev_container,
             cwd,
         } => {
-            if let Some(profile) = profile {
-                cx.update(|cx| workspace::switch_profile(&profile, cx));
-            }
             if !urls.is_empty() {
                 cx.update(|cx| {
                     match OpenRequest::parse(
@@ -655,8 +651,7 @@ pub async fn handle_cli_request(
                 return;
             }
 
-            let paths =
-                cx.update(|cx| workspace::route_path_strings_to_assigned_profiles(paths, cx));
+            let paths = workspace::route_path_strings_to_assigned_profiles(paths);
             if paths.is_empty() && diff_paths.is_empty() {
                 responses.send(CliResponse::Exit { status: 0 }).log_err();
                 return;
@@ -2826,7 +2821,6 @@ mod tests {
             open_behavior,
             env: None,
             user_data_dir: None,
-            profile: None,
             dev_container: false,
             cwd: None,
         }
@@ -2846,7 +2840,6 @@ mod tests {
             open_behavior,
             env: None,
             user_data_dir: None,
-            profile: None,
             dev_container: false,
             cwd: None,
         }
