@@ -20,6 +20,7 @@
 //! the Android app in `remote-android/` follows as well. Files can be read
 //! and downloaded remotely but never written: changes go through the agent.
 
+mod bridge;
 mod channel;
 mod crypto;
 mod delta;
@@ -97,7 +98,10 @@ const MAX_THREADS: usize = 30;
 pub fn init(cx: &mut App) {
     let remote = cx.new(|_| PraxisRemote::new());
     cx.set_global(GlobalPraxisRemote(remote.clone()));
-    remote.update(cx, |remote, cx| remote.start(false, cx));
+    remote.update(cx, |remote, cx| {
+        remote._bridge_server = bridge::start_peer_server(cx);
+        remote.start(false, cx);
+    });
 
     cx.background_spawn(async {
         let legacy_config = store::legacy_config_path();
@@ -130,6 +134,9 @@ enum RemoteStatus {
     },
     Connecting,
     Connected,
+    /// Another Praxis profile process owns the phone connection; this process
+    /// exposes its windows to it via the local bridge.
+    Shared,
     /// GitHub cannot be reached for now; Praxis keeps trying.
     Offline(String),
     /// Praxis Remote stopped. `sign_in` says whether signing in again is the
@@ -151,6 +158,7 @@ pub(crate) struct PraxisRemote {
     /// Set while `praxis --remote pair` waits, so pairing is approved in that
     /// terminal instead of a window, which a headless machine may not show.
     terminal_approver: Option<mpsc::UnboundedSender<PairingQuestion>>,
+    _bridge_server: Option<bridge::PeerServerHandle>,
     _task: Option<Task<()>>,
 }
 
@@ -199,6 +207,12 @@ pub fn cli_status(cx: &App) -> Option<CliStatus> {
         ),
         RemoteStatus::Connecting => ("Connecting to GitHub.".to_string(), None, false, false),
         RemoteStatus::Connected => ("Connected.".to_string(), None, true, false),
+        RemoteStatus::Shared => (
+            "Connected via another Praxis profile window.".to_string(),
+            None,
+            true,
+            false,
+        ),
         RemoteStatus::Offline(reason) => (
             format!("GitHub can't be reached, and Praxis keeps trying: {reason}"),
             None,
@@ -259,6 +273,7 @@ pub fn cli_sign_in(cx: &mut App) -> bool {
         RemoteStatus::SigningIn { .. }
         | RemoteStatus::Connecting
         | RemoteStatus::Connected
+        | RemoteStatus::Shared
         | RemoteStatus::Offline(_) => false,
     })
 }
@@ -311,6 +326,7 @@ impl PraxisRemote {
             phones: Vec::new(),
             commands: None,
             terminal_approver: None,
+            _bridge_server: None,
             _task: None,
         }
     }
@@ -331,21 +347,75 @@ impl PraxisRemote {
         cx.notify();
         let http = cx.http_client();
         self._task = Some(cx.spawn(async move |this, cx| {
-            let _channel_lock = match cx
-                .background_spawn(async { store::acquire_channel_lock() })
-                .await
-            {
-                Ok(lock) => lock,
-                Err(error) => {
-                    this.update(cx, |this, cx| {
-                        this.status = RemoteStatus::Failed {
-                            reason: format!("{error:#}"),
-                            sign_in: false,
-                        };
-                        cx.notify();
-                    })
-                    .log_err();
-                    return;
+            let mut resolved_device: Option<String> = None;
+            let _channel_lock = loop {
+                match cx
+                    .background_spawn(async { store::acquire_channel_lock() })
+                    .await
+                {
+                    Ok(store::ChannelLock::Acquired(lock)) => break lock,
+                    Ok(store::ChannelLock::Busy) => {
+                        let state = cx.background_spawn(async { store::load_state() }).await;
+                        if let Ok(Some(state)) = state {
+                            if resolved_device.is_none() {
+                                resolved_device = Some(resolve_device_name().await);
+                            }
+                            let device_name = resolved_device.clone();
+                            if this
+                                .update(cx, |this, cx| {
+                                    let changed = this.status != RemoteStatus::Shared
+                                        || this.login.as_deref() != Some(state.login.as_str())
+                                        || this.phones != state.phones
+                                        || this.device != device_name;
+                                    if changed {
+                                        this.status = RemoteStatus::Shared;
+                                        this.login = Some(state.login);
+                                        this.device = device_name;
+                                        this.phones = state.phones;
+                                        cx.notify();
+                                    }
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        } else if sign_in {
+                            this.update(cx, |this, cx| {
+                                this.status = RemoteStatus::Failed {
+                                    reason: "Another Praxis window is already signing in to Praxis Remote."
+                                        .to_string(),
+                                    sign_in: false,
+                                };
+                                cx.notify();
+                            })
+                            .log_err();
+                            return;
+                        } else if this
+                            .update(cx, |this, cx| {
+                                if this.status != RemoteStatus::Off {
+                                    this.status = RemoteStatus::Off;
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(2))
+                            .await;
+                    }
+                    Err(error) => {
+                        this.update(cx, |this, cx| {
+                            this.status = RemoteStatus::Failed {
+                                reason: format!("{error:#}"),
+                                sign_in: false,
+                            };
+                            cx.notify();
+                        })
+                        .log_err();
+                        return;
+                    }
                 }
             };
             if sign_in {

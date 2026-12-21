@@ -21,10 +21,7 @@ use util::ResultExt as _;
 use super::crypto::{self, Key, PROTOCOL, PairingKey, PairingSecrets};
 use super::github::{self, Api, SignedOut, Tokens};
 use super::store::{self, LocalState, PhoneInfo, Secrets};
-use super::{
-    PairingQuestion, PraxisRemote, RemoteStatus, Watch, handle_paired, resolve_device_name,
-    snapshot, status,
-};
+use super::{PairingQuestion, PraxisRemote, RemoteStatus, Watch, resolve_device_name};
 use crate::automation::workspace_windows;
 
 const META_FILE: &str = "praxis-remote.json";
@@ -846,8 +843,7 @@ impl Channel {
             }
             op => {
                 let device = self.device.clone();
-                let task = cx.update(|cx| handle_paired(op, args, &device, phone_id, cx));
-                task.await
+                super::bridge::handle_paired_routed(op, args, &device, phone_id, cx).await
             }
         }
     }
@@ -1009,7 +1005,7 @@ impl Channel {
             return Ok(());
         }
 
-        let snapshots = self.snapshots(cx);
+        let snapshots = self.snapshots(cx).await;
         let fingerprint = serde_json::to_string(&snapshots)?;
         let changed = self.published.as_deref() != Some(fingerprint.as_str());
         let settled = self.settle_at.is_some_and(|at| Instant::now() >= at);
@@ -1068,7 +1064,7 @@ impl Channel {
 
     /// Each paired phone's snapshot, without a timestamp. Nothing is looked
     /// at while no phone is paired.
-    fn snapshots(&self, cx: &mut AsyncApp) -> BTreeMap<String, Value> {
+    async fn snapshots(&self, cx: &mut AsyncApp) -> BTreeMap<String, Value> {
         if self.phones.is_empty() {
             return BTreeMap::new();
         }
@@ -1078,16 +1074,13 @@ impl Channel {
             .keys()
             .map(|id| (id.clone(), self.watches.get(id).cloned()))
             .collect();
-        cx.update(|cx| {
-            let status = status(&device, cx);
-            watches
-                .into_iter()
-                .map(|(id, watch)| {
-                    let snapshot = snapshot(&status, watch.as_ref(), cx);
-                    (id, snapshot)
-                })
-                .collect()
-        })
+        let status = super::bridge::aggregated_status(&device, cx).await;
+        let mut results = BTreeMap::new();
+        for (id, watch) in watches {
+            let snapshot = super::bridge::aggregated_snapshot(&status, watch.as_ref(), cx).await;
+            results.insert(id, snapshot);
+        }
+        results
     }
 }
 

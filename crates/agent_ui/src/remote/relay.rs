@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use super::crypto::{self, Key};
 use super::delta::PeerDeltaTracker;
 use super::direct::{DirectConnection, DirectTransport, OnDirectMessage};
-use super::{Watch, channel, handle_paired, snapshot, status};
+use super::{Watch, channel};
 
 // Application-specific ephemeral events: never public notes or stored DMs.
 const PACKET_KIND: u16 = 21761;
@@ -460,6 +460,7 @@ async fn serve(
                     Duration::from_secs(1)
                 };
                 next_snapshot = now_instant + tick_interval;
+                let mut current_status: Option<Value> = None;
                 for (phone, watch) in &watches {
                     if !watch.deltas
                         && non_delta_checked_at
@@ -482,10 +483,15 @@ async fn serve(
                         continue;
                     }
                     non_delta_checked_at.insert(phone.clone(), now_instant);
-                    let value = cx.update(|cx| {
-                        let current = status(&device, cx);
-                        snapshot(&current, Some(watch), cx)
-                    });
+                    let current = match &current_status {
+                        Some(current) => current,
+                        None => {
+                            let status = super::bridge::aggregated_status(&device, cx).await;
+                            current_status.insert(status)
+                        }
+                    };
+                    let value =
+                        super::bridge::aggregated_snapshot(current, Some(watch), cx).await;
                     let Some((packet, prepared)) = delta_tracker.prepare_packet(
                         phone,
                         &epoch,
@@ -588,10 +594,14 @@ async fn serve(
                         } else if matches!(request.op.as_str(), "unpair" | "batch") {
                             Err(anyhow!("Use the GitHub channel for this operation"))
                         } else {
-                            let task = cx.update(|cx| {
-                                handle_paired(&request.op, &request.args, &device, &peer.id, cx)
-                            });
-                            let response = task.await;
+                            let response = super::bridge::handle_paired_routed(
+                                &request.op,
+                                &request.args,
+                                &device,
+                                &peer.id,
+                                cx,
+                            )
+                            .await;
                             if response.is_ok() && !is_read_only_op(&request.op) {
                                 next_snapshot = Instant::now();
                             }
