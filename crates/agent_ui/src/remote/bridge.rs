@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::channel::oneshot;
-use gpui::{App, AsyncApp, Task};
+use gpui::{App, AppContext as _, AsyncApp, Task};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -432,6 +432,7 @@ fn call_peer_blocking(
     }
 }
 
+#[derive(Debug)]
 enum PeerCallError {
     Unreachable(anyhow::Error),
     Failed(anyhow::Error),
