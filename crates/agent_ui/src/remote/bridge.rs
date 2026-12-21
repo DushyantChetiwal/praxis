@@ -624,46 +624,50 @@ pub(super) async fn handle_paired_routed(
 
     if matches!(op, "file_chunk" | "file_finish" | "file_discard")
         && let Some(upload_id) = args.get("upload_id").and_then(Value::as_str)
-        && let Some(endpoint) = REGISTRY.lock().upload_routes.get(upload_id).cloned()
     {
-        let result = call_peer(
-            endpoint,
-            WireKind::Op {
-                op: op.to_string(),
-                args: args.clone(),
-                device: device.to_string(),
-                phone: phone.to_string(),
-            },
-            OP_TIMEOUT,
-            cx,
-        )
-        .await;
-        if matches!(op, "file_finish" | "file_discard") {
-            REGISTRY.lock().upload_routes.remove(upload_id);
+        let endpoint = REGISTRY.lock().upload_routes.get(upload_id).cloned();
+        if let Some(endpoint) = endpoint {
+            let result = call_peer(
+                endpoint,
+                WireKind::Op {
+                    op: op.to_string(),
+                    args: args.clone(),
+                    device: device.to_string(),
+                    phone: phone.to_string(),
+                },
+                OP_TIMEOUT,
+                cx,
+            )
+            .await;
+            if matches!(op, "file_finish" | "file_discard") {
+                REGISTRY.lock().upload_routes.remove(upload_id);
+            }
+            return result;
         }
-        return result;
     }
 
     if matches!(op, "image_chunk" | "image_finish" | "image_discard")
         && let Some(session_id) = args.get("session_id").and_then(Value::as_str)
-        && let Some(endpoint) = REGISTRY.lock().image_routes.get(session_id).cloned()
     {
-        let result = call_peer(
-            endpoint,
-            WireKind::Op {
-                op: op.to_string(),
-                args: args.clone(),
-                device: device.to_string(),
-                phone: phone.to_string(),
-            },
-            OP_TIMEOUT,
-            cx,
-        )
-        .await;
-        if matches!(op, "image_finish" | "image_discard") {
-            REGISTRY.lock().image_routes.remove(session_id);
+        let endpoint = REGISTRY.lock().image_routes.get(session_id).cloned();
+        if let Some(endpoint) = endpoint {
+            let result = call_peer(
+                endpoint,
+                WireKind::Op {
+                    op: op.to_string(),
+                    args: args.clone(),
+                    device: device.to_string(),
+                    phone: phone.to_string(),
+                },
+                OP_TIMEOUT,
+                cx,
+            )
+            .await;
+            if matches!(op, "image_finish" | "image_discard") {
+                REGISTRY.lock().image_routes.remove(session_id);
+            }
+            return result;
         }
-        return result;
     }
 
     let window = args.get("window").and_then(Value::as_u64);
