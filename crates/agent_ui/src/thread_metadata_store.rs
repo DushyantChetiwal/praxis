@@ -2871,7 +2871,7 @@ mod tests {
 
         let kvp = cx.update(|cx| KeyValueStore::global(cx));
         assert!(
-            gpui::block_on(kvp.read_kvp("thread-metadata-remote-connection-backfill".to_string()))
+            kvp.read_kvp("thread-metadata-remote-connection-backfill")
                 .unwrap()
                 .is_none(),
             "migration must stay unmarked until a remote workspace exists"
