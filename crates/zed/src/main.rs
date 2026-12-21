@@ -279,7 +279,7 @@ fn main() {
         .as_deref()
         .filter(|profile| *profile != paths::DEFAULT_PROFILE)
         .map(str::to_owned);
-    paths::set_profile(effective_profile);
+    paths::set_profile(effective_profile.clone());
     if let Some(dir) = args.user_data_dir.as_deref() {
         let dir = std::path::Path::new(dir);
         if dir
@@ -292,13 +292,20 @@ fn main() {
             paths::set_base_data_dir(base.to_path_buf());
         }
     } else {
-        paths::set_base_data_dir(base);
+        paths::set_base_data_dir(base.clone());
     }
     let mut restart_arguments = if let Some(directory) = args.user_data_dir.as_deref() {
         let directory = paths::set_custom_data_dir(directory);
         vec![
             std::ffi::OsString::from("--user-data-dir"),
             directory.as_os_str().to_owned(),
+        ]
+    } else if let Some(profile) = effective_profile.as_deref() {
+        let directory = paths::profile_data_dir(&base, profile);
+        let directory = paths::set_custom_data_dir(directory.to_string_lossy().as_ref());
+        vec![
+            std::ffi::OsString::from("--profile"),
+            std::ffi::OsString::from(profile),
         ]
     } else {
         if *release_channel::RELEASE_CHANNEL != release_channel::ReleaseChannel::Stable {

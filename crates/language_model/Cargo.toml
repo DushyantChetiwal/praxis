@@ -30,7 +30,6 @@ image.workspace = true
 language_model_core.workspace = true
 log.workspace = true
 parking_lot = { workspace = true, optional = true }
-paths.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

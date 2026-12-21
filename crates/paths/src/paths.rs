@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, OnceLock, RwLock};
+use std::sync::{LazyLock, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use util::paths::SanitizedPath;
@@ -53,8 +53,8 @@ pub const APP_NAME_LOWERCASE: &str = {
 /// The directory will be created if it doesn't exist when set.
 static CUSTOM_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// The active profile name. Can be changed at runtime to switch profiles in place.
-static PROFILE: RwLock<Option<String>> = RwLock::new(None);
+/// The active profile name, set once at startup before any path is read.
+static PROFILE: OnceLock<String> = OnceLock::new();
 
 /// The data directory shared by all profiles (the default profile's data dir).
 static BASE_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -62,19 +62,16 @@ static BASE_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// The name of the implicit default profile, which uses the base data directory.
 pub const DEFAULT_PROFILE: &str = "default";
 
-/// Sets the active profile name.
+/// Sets the active profile name. Must be called before any path is resolved.
 pub fn set_profile(profile: Option<String>) {
-    *PROFILE
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = profile;
+    if let Some(profile) = profile {
+        let _ = PROFILE.set(profile);
+    }
 }
 
 /// The active profile name, if any.
-pub fn profile() -> Option<String> {
-    PROFILE
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
+pub fn profile() -> Option<&'static str> {
+    PROFILE.get().map(String::as_str)
 }
 
 /// Sets the data directory shared by all profiles.
@@ -101,35 +98,6 @@ pub fn is_valid_profile_name(name: &str) -> bool {
 /// The data directory for a named profile under `base`.
 pub fn profile_data_dir(base: &Path, profile: &str) -> PathBuf {
     base.join("profiles").join(profile)
-}
-
-/// The config directory for a named profile.
-pub fn profile_config_dir(profile: &str) -> PathBuf {
-    profile_data_dir(base_data_dir(), profile).join("config")
-}
-
-/// The settings file for the active profile.
-pub fn active_settings_file() -> PathBuf {
-    match profile() {
-        Some(profile) => profile_config_dir(&profile).join("settings.json"),
-        None => config_dir().join("settings.json"),
-    }
-}
-
-/// The global settings file for the active profile.
-pub fn active_global_settings_file() -> PathBuf {
-    match profile() {
-        Some(profile) => profile_config_dir(&profile).join("global_settings.json"),
-        None => config_dir().join("global_settings.json"),
-    }
-}
-
-/// The development credentials file for the active profile.
-pub fn active_credentials_file() -> PathBuf {
-    match profile() {
-        Some(profile) => profile_config_dir(&profile).join("development_credentials"),
-        None => config_dir().join("development_credentials"),
-    }
 }
 
 /// Infers a profile name from a data directory laid out as `<base>/profiles/<name>`.

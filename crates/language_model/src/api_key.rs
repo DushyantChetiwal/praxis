@@ -21,7 +21,6 @@ pub struct ApiKeyState {
     env_var: EnvVar,
     load_status: LoadStatus,
     load_task: Option<ApiKeyLoad>,
-    profile: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -80,7 +79,6 @@ impl ApiKeyState {
             env_var,
             load_status: LoadStatus::NotLoaded,
             load_task: None,
-            profile: paths::profile(),
         }
     }
 
@@ -153,7 +151,6 @@ impl ApiKeyState {
             self.load_task = None;
             cx.notify();
         }
-        self.profile = paths::profile();
 
         cx.spawn(async move |ent, cx| {
             if let Some(key) = &key {
@@ -193,12 +190,8 @@ impl ApiKeyState {
         provider: Arc<dyn CredentialsProvider>,
         cx: &mut Context<Ent>,
     ) {
-        let profile = paths::profile();
-        if url != self.url || profile != self.profile {
+        if url != self.url {
             if !self.is_from_env_var() {
-                self.profile = profile;
-                self.load_status = LoadStatus::NotLoaded;
-                self.load_task = None;
                 // loading will continue even though this result task is dropped
                 let _task = self.load_if_needed(url, get_this, provider, cx);
             }
@@ -214,7 +207,6 @@ impl ApiKeyState {
     ) -> Task<Result<(), AuthenticateError>> {
         if let LoadStatus::NotPresent | LoadStatus::Error(_) = &self.load_status
             && self.url == url
-            && self.profile == paths::profile()
         {
             return Task::ready(Ok(()));
         }
@@ -234,17 +226,10 @@ impl ApiKeyState {
         provider: Arc<dyn CredentialsProvider>,
         cx: &mut Context<Ent>,
     ) -> Task<Result<(), AuthenticateError>> {
-        let profile = paths::profile();
         if let LoadStatus::Loaded { .. } = &self.load_status
             && self.url == url
-            && self.profile == profile
         {
             return Task::ready(Ok(()));
-        }
-        if self.profile != profile {
-            self.profile = profile.clone();
-            self.load_status = LoadStatus::NotLoaded;
-            self.load_task = None;
         }
 
         if let Some(key) = &self.env_var.value
@@ -263,7 +248,7 @@ impl ApiKeyState {
         {
             load_task.completion.clone()
         } else {
-            let load_task = Self::load(url.clone(), profile, get_this, provider, cx);
+            let load_task = Self::load(url.clone(), get_this, provider, cx);
             let completion = load_task.completion.clone();
             self.url = url;
             self.load_status = LoadStatus::NotLoaded;
@@ -280,7 +265,6 @@ impl ApiKeyState {
 
     fn load<Ent: 'static>(
         url: SharedString,
-        profile: Option<String>,
         get_this: impl Fn(&mut Ent) -> &mut Self + 'static,
         provider: Arc<dyn CredentialsProvider>,
         cx: &Context<Ent>,
@@ -292,7 +276,6 @@ impl ApiKeyState {
             ent.update(cx, |ent, cx| {
                 let key_state = get_this(ent);
                 key_state.url = url;
-                key_state.profile = profile;
                 key_state.load_status = load_status;
                 key_state.load_task = None;
                 cx.notify();

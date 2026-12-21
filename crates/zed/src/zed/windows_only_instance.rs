@@ -29,10 +29,13 @@ use windows::{
 
 use crate::{Args, OpenListener, RawOpenRequest};
 
-/// Identifies this instance's mutex and pipe. Profiles are switched in place,
-/// so the instance key stays stable across profile changes.
+/// Identifies this instance's mutex and pipe. Profiles get their own so two
+/// profiles can run at the same time without forwarding to each other.
 fn instance_key() -> String {
-    app_identifier().to_string()
+    match paths::profile() {
+        Some(profile) => format!("{}-profile-{}", app_identifier(), profile),
+        None => app_identifier().to_string(),
+    }
 }
 
 #[inline]
@@ -173,7 +176,6 @@ fn send_args_to_instance(args: &Args) -> anyhow::Result<()> {
             open_behavior: Default::default(),
             env: None,
             user_data_dir: args.user_data_dir.clone(),
-            profile: args.profile.clone(),
             dev_container: args.dev_container,
             cwd: std::env::current_dir().ok(),
         }

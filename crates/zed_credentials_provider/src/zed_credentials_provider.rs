@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 
@@ -169,31 +170,27 @@ impl CredentialsProvider for KeychainCredentialsProvider {
 ///
 /// Its existence is purely to work around the annoyance of having to constantly
 /// re-allow access to the system keychain when developing Zed.
-struct DevelopmentCredentialsProvider;
+struct DevelopmentCredentialsProvider {
+    path: PathBuf,
+}
 
 impl DevelopmentCredentialsProvider {
     fn new() -> Self {
-        Self
-    }
+        let path = paths::config_dir().join("development_credentials");
 
-    fn path(&self) -> std::path::PathBuf {
-        paths::active_credentials_file()
+        Self { path }
     }
 
     fn load_credentials(&self) -> Result<HashMap<String, (String, Vec<u8>)>> {
-        let json = std::fs::read(self.path())?;
+        let json = std::fs::read(&self.path)?;
         let credentials: HashMap<String, (String, Vec<u8>)> = serde_json::from_slice(&json)?;
 
         Ok(credentials)
     }
 
     fn save_credentials(&self, credentials: &HashMap<String, (String, Vec<u8>)>) -> Result<()> {
-        let path = self.path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string(credentials)?;
-        std::fs::write(path, json)?;
+        std::fs::write(&self.path, json)?;
 
         Ok(())
     }

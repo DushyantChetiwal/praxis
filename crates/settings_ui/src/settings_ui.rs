@@ -29,7 +29,7 @@ use std::{
     collections::{HashMap, HashSet},
     num::{NonZero, NonZeroU32},
     ops::Range,
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
     sync::{Arc, LazyLock, RwLock},
     time::Duration,
@@ -4786,15 +4786,10 @@ fn open_user_settings_in_workspace(
     let project = workspace.project().clone();
 
     cx.spawn_in(window, async move |workspace, cx| {
-        let settings_path = paths::active_settings_file();
-        let config_dir_path = settings_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| paths::config_dir().clone());
         let (config_dir, settings_file) = project.update(cx, |project, cx| {
             (
-                project.try_windows_path_to_wsl(&config_dir_path, cx),
-                project.try_windows_path_to_wsl(&settings_path, cx),
+                project.try_windows_path_to_wsl(paths::config_dir().as_path(), cx),
+                project.try_windows_path_to_wsl(paths::settings_file().as_path(), cx),
             )
         });
         let config_dir = config_dir.await?;
