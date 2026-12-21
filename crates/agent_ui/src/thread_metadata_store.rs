@@ -2871,11 +2871,9 @@ mod tests {
 
         let kvp = cx.update(|cx| KeyValueStore::global(cx));
         assert!(
-            gpui::block_on(kvp.read_kvp(
-                "thread-metadata-remote-connection-backfill".to_string()
-            ))
-            .unwrap()
-            .is_none(),
+            gpui::block_on(kvp.read_kvp("thread-metadata-remote-connection-backfill".to_string()))
+                .unwrap()
+                .is_none(),
             "migration must stay unmarked until a remote workspace exists"
         );
 
@@ -2940,18 +2938,10 @@ mod tests {
         let remote_paths = PathList::new(&[Path::new("/remote-project")]);
         let local_paths = PathList::new(&[Path::new("/local-project")]);
         let now = Utc::now();
-        let remote_metadata = make_metadata(
-            "remote-session",
-            "Remote Thread",
-            now,
-            remote_paths.clone(),
-        );
-        let local_metadata = make_metadata(
-            "local-session",
-            "Local Thread",
-            now,
-            local_paths.clone(),
-        );
+        let remote_metadata =
+            make_metadata("remote-session", "Remote Thread", now, remote_paths.clone());
+        let local_metadata =
+            make_metadata("local-session", "Local Thread", now, local_paths.clone());
 
         cx.update(|cx| {
             let store = ThreadMetadataStore::global(cx);
