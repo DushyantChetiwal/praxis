@@ -909,15 +909,15 @@ impl TitleBar {
                                     registry.save().log_err();
                                 }
                                 if !is_current {
-                                    match workspace::open_profile_process(
+                                    if workspace::open_profile_process(
                                         &profile_for_click,
                                         folder_for_click.as_deref(),
                                         remote_connection_for_click.as_ref(),
-                                    ) {
-                                        Ok(()) => window.remove_window(),
-                                        Err(error) => log::error!(
-                                            "Failed to open profile {profile_for_click}: {error}"
-                                        ),
+                                    )
+                                    .log_err()
+                                    .is_some()
+                                    {
+                                        window.remove_window();
                                     }
                                 }
                             },
