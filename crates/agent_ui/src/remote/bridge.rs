@@ -22,7 +22,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use util::ResultExt as _;
 
-use super::{Watch, crypto, handle_paired, ordered_workspace_windows, snapshot, status, thread, with_workspace};
+use super::{
+    Watch, crypto, handle_paired, ordered_workspace_windows, snapshot, status, thread,
+    with_workspace,
+};
 
 const STATUS_TIMEOUT: Duration = Duration::from_millis(600);
 const OP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -228,7 +231,11 @@ pub(super) fn start_peer_server(cx: &mut App) -> Option<PeerServerHandle> {
     })
 }
 
-fn accept_loop(listener: TcpListener, expected_token: String, tx: async_channel::Sender<IncomingRequest>) {
+fn accept_loop(
+    listener: TcpListener,
+    expected_token: String,
+    tx: async_channel::Sender<IncomingRequest>,
+) {
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             break;
@@ -491,8 +498,9 @@ fn merge_peer_statuses(mut local: Value, peer_statuses: Vec<(PeerEndpoint, Value
             let Some(local_window_id) = win.get("id").and_then(Value::as_u64) else {
                 continue;
             };
-            let exposed_id = if let Some(&existing) =
-                registry.peer_to_window.get(&(endpoint.pid, local_window_id))
+            let exposed_id = if let Some(&existing) = registry
+                .peer_to_window
+                .get(&(endpoint.pid, local_window_id))
             {
                 existing
             } else {

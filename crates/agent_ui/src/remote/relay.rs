@@ -490,8 +490,7 @@ async fn serve(
                             current_status.insert(status)
                         }
                     };
-                    let value =
-                        super::bridge::aggregated_snapshot(current, Some(watch), cx).await;
+                    let value = super::bridge::aggregated_snapshot(current, Some(watch), cx).await;
                     let Some((packet, prepared)) = delta_tracker.prepare_packet(
                         phone,
                         &epoch,
