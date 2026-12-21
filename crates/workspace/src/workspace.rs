@@ -12248,7 +12248,10 @@ pub fn open_profile_process(
             } else {
                 format!("/{path}")
             };
-            command.arg(format!("ssh://{user}{}{port}{path}", ssh.host));
+            command.arg(format!(
+                "ssh://{user}{}{port}{path}",
+                ssh.host.to_bracketed_string()
+            ));
         }
         #[cfg(target_os = "windows")]
         (Some(folder), Some(remote::RemoteConnectionOptions::Wsl(wsl))) => {
@@ -12257,7 +12260,9 @@ pub fn open_profile_process(
                 .as_deref()
                 .map(|user| format!("{user}@"))
                 .unwrap_or_default();
-            command.arg("--wsl").arg(format!("{user}{}", wsl.distro_name));
+            command
+                .arg("--wsl")
+                .arg(format!("{user}{}", wsl.distro_name));
             command.arg(folder);
         }
         (Some(folder), _) => {
