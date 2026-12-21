@@ -48,11 +48,11 @@ pub(super) struct Secrets {
 }
 
 pub(super) fn state_path() -> PathBuf {
-    paths::data_dir().join("remote").join("state.json")
+    paths::base_data_dir().join("remote").join("state.json")
 }
 
 fn secrets_path() -> PathBuf {
-    paths::data_dir().join("remote").join("secrets.json")
+    paths::base_data_dir().join("remote").join("secrets.json")
 }
 
 /// Where the sign-in is kept, when the keychain could not be used.
@@ -89,7 +89,7 @@ fn lock_channel_file(path: &std::path::Path) -> Result<std::fs::File> {
 
 /// The configuration file of the first version, which needed a repository.
 pub(super) fn legacy_config_path() -> PathBuf {
-    paths::data_dir().join("remote").join("config.json")
+    paths::base_data_dir().join("remote").join("config.json")
 }
 
 pub(super) fn load_state() -> Result<Option<LocalState>> {
